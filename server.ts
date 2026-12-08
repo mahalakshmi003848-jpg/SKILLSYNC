@@ -7,12 +7,20 @@ import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
+import { AuthRequest, requireAuth } from './src/middleware/auth.ts';
+import type {
+  AnalyzedSkill,
+  LearningResource,
+  ProjectRecommendation,
+  RoadmapItem,
+  RoadmapPhaseKey,
+  SkillAnalysisRecord,
+} from './src/types/skillsync.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = 3000;
-const AUTH_SECRET = process.env.AUTH_SECRET || crypto.randomBytes(32).toString('hex');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -45,116 +53,40 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
-// ============================================================================
-// Server-Side Auth Store (scrypt password hashing + HMAC Bearer tokens)
-// ============================================================================
-interface StoredUser {
-  id: string;
-  email: string;
-  fullName: string;
-  passwordHash: string;
-  salt: string;
-  createdAt: string;
-}
-
-interface ResetTokenRecord {
-  code: string;
-  expiresAt: number;
-}
-
-const usersByEmail = new Map<string, StoredUser>();
-const resetCodesByEmail = new Map<string, ResetTokenRecord>();
-const revokedTokens = new Set<string>();
-
-function hashPassword(password: string, salt?: string): { hash: string; salt: string } {
-  const usedSalt = salt || crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, usedSalt, 64).toString('hex');
-  return { hash: derived, salt: usedSalt };
-}
-
-function verifyPassword(password: string, storedHash: string, salt: string): boolean {
-  const { hash } = hashPassword(password, salt);
-  const a = Buffer.from(hash, 'hex');
-  const b = Buffer.from(storedHash, 'hex');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
-}
-
-interface SessionPayload {
-  sub: string;
-  email: string;
-  fullName: string;
-  isDemo?: boolean;
-  exp: number;
-  jti: string;
-}
-
-function signToken(payload: Omit<SessionPayload, 'exp' | 'jti'>): string {
-  const fullPayload: SessionPayload = {
-    ...payload,
-    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
-    jti: crypto.randomBytes(12).toString('hex'),
-  };
-  const encoded = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
-  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(encoded).digest('base64url');
-  return `${encoded}.${sig}`;
-}
-
-function verifyToken(token: string): SessionPayload | null {
-  if (!token || revokedTokens.has(token)) return null;
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [encoded, sig] = parts;
-  const expectedSig = crypto.createHmac('sha256', AUTH_SECRET).update(encoded).digest('base64url');
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
-    if (!parsed.exp || parsed.exp < Date.now()) return null;
-    return parsed;
-  } catch {
-    return null;
+function canonicalUrlForSkill(skillName: string, fallbackPlatform: string): string {
+  const s = skillName.toLowerCase();
+  const skillDocs: Array<[RegExp, string]> = [
+    [/typescript/, 'https://www.typescriptlang.org/docs/'],
+    [/react/, 'https://react.dev/learn'],
+    [/next\.?js/, 'https://nextjs.org/docs'],
+    [/node\.?js|express/, 'https://nodejs.org/en/learn'],
+    [/postgres/, 'https://www.postgresql.org/docs/'],
+    [/mysql/, 'https://dev.mysql.com/doc/'],
+    [/\bsql\b/, 'https://www.w3schools.com/sql/'],
+    [/python/, 'https://docs.python.org/3/'],
+    [/pytorch/, 'https://pytorch.org/tutorials/'],
+    [/fastapi/, 'https://fastapi.tiangolo.com/tutorial/'],
+    [/docker/, 'https://docs.docker.com/get-started/'],
+    [/kubernetes|k8s/, 'https://kubernetes.io/docs/tutorials/'],
+    [/graphql/, 'https://graphql.org/learn/'],
+    [/redis/, 'https://redis.io/docs/latest/'],
+    [/vitest/, 'https://vitest.dev/guide/'],
+    [/jest/, 'https://jestjs.io/docs/getting-started'],
+    [/playwright/, 'https://playwright.dev/docs/intro'],
+    [/tailwind/, 'https://tailwindcss.com/docs'],
+    [/ci\/cd|github actions/, 'https://docs.github.com/en/actions'],
+    [/\bgit\b/, 'https://git-scm.com/doc'],
+    [/javascript/, 'https://developer.mozilla.org/en-US/docs/Web/JavaScript'],
+    [/accessibility|wcag/, 'https://developer.mozilla.org/en-US/docs/Web/Accessibility'],
+    [/rest\s*api/, 'https://developer.mozilla.org/en-US/docs/Glossary/REST'],
+    [/testing/, 'https://testing-library.com/docs/'],
+    [/aws/, 'https://docs.aws.amazon.com/'],
+    [/nlp|natural language|machine learning/, 'https://pytorch.org/tutorials/'],
+  ];
+  for (const [pattern, url] of skillDocs) {
+    if (pattern.test(s)) return url;
   }
-}
 
-interface AuthedRequest extends Request {
-  authUser?: SessionPayload;
-  rawToken?: string;
-}
-
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
-    return;
-  }
-  const token = authHeader.slice(7).trim();
-  const verified = verifyToken(token);
-  if (!verified) {
-    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-    return;
-  }
-  req.authUser = verified;
-  req.rawToken = token;
-  next();
-}
-
-function isValidEmail(email: unknown): email is string {
-  return typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) && email.length <= 160;
-}
-
-function sanitizeHttpsUrl(url: unknown, fallbackPlatform: string): string {
-  if (typeof url === 'string') {
-    try {
-      const parsed = new URL(url.trim());
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        return parsed.toString();
-      }
-    } catch {
-      // fall through to curated safe platform URL
-    }
-  }
   const map: Record<string, string> = {
     freeCodeCamp: 'https://www.freecodecamp.org/learn',
     'MDN Web Docs': 'https://developer.mozilla.org/en-US/docs/Web',
@@ -162,158 +94,219 @@ function sanitizeHttpsUrl(url: unknown, fallbackPlatform: string): string {
     Coursera: 'https://www.coursera.org/',
     edX: 'https://www.edx.org/',
     GitHub: 'https://github.com/explore',
+    'GitHub Learning Lab': 'https://skills.github.com/',
     'Official Docs': 'https://devdocs.io/',
   };
   return map[fallbackPlatform] || 'https://devdocs.io/';
 }
 
-// Auth Endpoints
-app.post('/api/auth/register', (req: Request, res: Response) => {
-  const { email, password, fullName } = req.body ?? {};
-  if (!isValidEmail(email)) {
-    res.status(400).json({ error: 'Please enter a valid email address.' });
-    return;
+function sanitizeHttpsUrl(url: unknown, fallbackPlatform: string, skillName = ''): string {
+  if (typeof url === 'string') {
+    try {
+      const parsed = new URL(url.trim());
+      const host = parsed.hostname.toLowerCase();
+      const blocked =
+        host === 'example.com' ||
+        host.endsWith('.example.com') ||
+        host === 'localhost' ||
+        host === '127.0.0.1';
+      if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && !blocked) {
+        return parsed.toString();
+      }
+    } catch {
+      // fall through to curated safe platform URL
+    }
   }
-  if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
-    res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
-    return;
-  }
-  if (typeof fullName !== 'string' || fullName.trim().length < 2 || fullName.trim().length > 100) {
-    res.status(400).json({ error: 'Please enter your full name (at least 2 characters).' });
-    return;
-  }
+  return canonicalUrlForSkill(skillName, fallbackPlatform);
+}
 
-  const normalizedEmail = email.trim().toLowerCase();
-  if (usersByEmail.has(normalizedEmail)) {
-    res.status(409).json({ error: 'An account with this email already exists. Please sign in instead.' });
-    return;
+function normalizePhase(rawPhase: unknown): RoadmapPhaseKey {
+  const val = String(rawPhase || '').toLowerCase();
+  if (val.includes('phase 4') || val.includes('readiness') || val.includes('interview')) {
+    return 'Phase 4 – Job Readiness';
   }
+  if (val.includes('phase 3') || val.includes('practical') || val.includes('project')) {
+    return 'Phase 3 – Practical Application';
+  }
+  if (val.includes('phase 2') || val.includes('development')) {
+    return 'Phase 2 – Skill Development';
+  }
+  return 'Phase 1 – Foundation';
+}
 
-  const { hash, salt } = hashPassword(password);
-  const user: StoredUser = {
-    id: `usr_${crypto.randomUUID().slice(0, 12)}`,
-    email: normalizedEmail,
-    fullName: fullName.trim(),
-    passwordHash: hash,
-    salt,
-    createdAt: new Date().toISOString(),
-  };
-  usersByEmail.set(normalizedEmail, user);
+const ALLOWED_PLATFORMS: LearningResource['platform'][] = [
+  'freeCodeCamp',
+  'MDN Web Docs',
+  'W3Schools',
+  'Coursera',
+  'edX',
+  'Official Docs',
+  'GitHub',
+  'GitHub Learning Lab',
+];
 
-  const token = signToken({ sub: user.id, email: user.email, fullName: user.fullName });
-  res.status(201).json({
-    token,
-    user: {
-      id: user.id,
-      email: user.email,
-      fullName: user.fullName,
-      createdAt: user.createdAt,
-    },
+const ALLOWED_RESOURCE_TYPES: LearningResource['resourceType'][] = [
+  'Documentation',
+  'Course',
+  'Tutorial',
+  'Video',
+  'Interactive Guide',
+  'Reference',
+  'Repository',
+];
+
+const ALLOWED_DIFFICULTIES: LearningResource['difficulty'][] = [
+  'Beginner',
+  'Intermediate',
+  'Advanced',
+];
+
+function normalizeResourcesList(
+  rawList: unknown[],
+  skills: AnalyzedSkill[]
+): LearningResource[] {
+  const skillByName = new Map(skills.map((s) => [s.name.toLowerCase(), s]));
+  const seen = new Set<string>();
+  const out: LearningResource[] = [];
+
+  for (let idx = 0; idx < rawList.length; idx++) {
+    const r = (rawList[idx] || {}) as Record<string, unknown>;
+    const skillName = String(r.skillName || '').trim();
+    const title = String(r.title || '').trim();
+    if (!skillName || !title) continue;
+
+    const rawPlatform = String(r.platform || 'Official Docs') as LearningResource['platform'];
+    const platform: LearningResource['platform'] = ALLOWED_PLATFORMS.includes(rawPlatform)
+      ? rawPlatform
+      : 'Official Docs';
+    const rawType = String(r.resourceType || 'Documentation') as LearningResource['resourceType'];
+    const resourceType: LearningResource['resourceType'] = ALLOWED_RESOURCE_TYPES.includes(rawType)
+      ? rawType
+      : 'Documentation';
+    const rawDiff = String(r.difficulty || 'Intermediate') as LearningResource['difficulty'];
+    const difficulty: LearningResource['difficulty'] = ALLOWED_DIFFICULTIES.includes(rawDiff)
+      ? rawDiff
+      : 'Intermediate';
+    const url = sanitizeHttpsUrl(r.url, platform, skillName);
+
+    const dedupeKey = `${skillName.toLowerCase()}::${title.toLowerCase()}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const matchedSkill = skillByName.get(skillName.toLowerCase());
+    out.push({
+      id: `res_${idx}_${crypto.randomBytes(3).toString('hex')}`,
+      skillId: matchedSkill?.id,
+      skillName,
+      title,
+      platform,
+      resourceType,
+      difficulty,
+      estimatedTime: String(r.estimatedTime || '4-6 hours'),
+      description: String(r.description || ''),
+      reason: String(
+        r.reason ||
+          matchedSkill?.whyItMatters ||
+          matchedSkill?.gapExplanation ||
+          ''
+      ),
+      url,
+    });
+  }
+  return out;
+}
+
+function normalizeProjectsList(
+  rawList: unknown[],
+  skills: AnalyzedSkill[]
+): ProjectRecommendation[] {
+  const seen = new Set<string>();
+  const gapSkillNames = skills
+    .filter((s) => s.status === 'missing' || s.status === 'partial')
+    .map((s) => s.name);
+  const out: ProjectRecommendation[] = [];
+
+  for (let idx = 0; idx < rawList.length; idx++) {
+    const p = (rawList[idx] || {}) as Record<string, unknown>;
+    const title = String(p.title || '').trim();
+    if (!title) continue;
+    const dedupeKey = title.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const rawDiff = String(p.difficulty || 'Intermediate') as ProjectRecommendation['difficulty'];
+    const difficulty: ProjectRecommendation['difficulty'] = ALLOWED_DIFFICULTIES.includes(rawDiff)
+      ? rawDiff
+      : 'Intermediate';
+    const skillsCovered = Array.isArray(p.skillsCovered)
+      ? p.skillsCovered.map(String).filter(Boolean)
+      : [];
+    const technologies = Array.isArray(p.technologies)
+      ? p.technologies.map(String).filter(Boolean)
+      : skillsCovered;
+    const primarySkill = skillsCovered[0] || gapSkillNames[0] || '';
+
+    out.push({
+      id: `prj_${idx}_${crypto.randomBytes(3).toString('hex')}`,
+      title,
+      description: String(p.description || ''),
+      skillsCovered,
+      technologies,
+      difficulty,
+      estimatedDuration: String(p.estimatedDuration || '1-2 weeks'),
+      whyRecommended: String(p.whyRecommended || p.expectedOutcome || ''),
+      expectedOutcome: String(p.expectedOutcome || ''),
+      milestones: Array.isArray(p.milestones) ? p.milestones.map(String).filter(Boolean) : [],
+      resourceUrl: p.resourceUrl
+        ? sanitizeHttpsUrl(p.resourceUrl, 'GitHub', primarySkill)
+        : canonicalUrlForSkill(primarySkill, 'GitHub'),
+    });
+  }
+  return out;
+}
+
+function syncRoadmapWithResources(
+  roadmap: RoadmapItem[],
+  resources: LearningResource[]
+): RoadmapItem[] {
+  if (!roadmap.length || !resources.length) return roadmap;
+  const resBySkill = new Map<string, LearningResource>();
+  for (const res of resources) {
+    const k = res.skillName.toLowerCase();
+    if (!resBySkill.has(k)) resBySkill.set(k, res);
+  }
+  return roadmap.map((item) => {
+    const matched = resBySkill.get(item.skillName.toLowerCase());
+    if (!matched) return item;
+    return {
+      ...item,
+      resourceTitle: matched.title || item.resourceTitle,
+      resourcePlatform: matched.platform || item.resourcePlatform,
+      resourceUrl: matched.url || item.resourceUrl,
+    };
   });
-});
+}
 
-app.post('/api/auth/login', (req: Request, res: Response) => {
-  const { email, password } = req.body ?? {};
-  if (!isValidEmail(email) || typeof password !== 'string' || !password) {
-    res.status(400).json({ error: 'Valid email and password are required.' });
-    return;
+function parseGeminiJson<T = Record<string, unknown>>(rawText: string | undefined): T {
+  const cleaned = (rawText ?? '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) {
+    throw Object.assign(new Error('AI service returned an empty response. Please try again.'), {
+      statusCode: 502,
+    });
   }
-  const normalizedEmail = email.trim().toLowerCase();
-  const user = usersByEmail.get(normalizedEmail);
-  if (!user || !verifyPassword(password, user.passwordHash, user.salt)) {
-    res.status(401).json({ error: 'Invalid email or password.' });
-    return;
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    throw Object.assign(
+      new Error('AI service returned an invalid JSON response. Please try again.'),
+      { statusCode: 502 }
+    );
   }
-  const token = signToken({ sub: user.id, email: user.email, fullName: user.fullName });
-  res.json({
-    token,
-    user: {
-      id: user.id,
-      email: user.email,
-      fullName: user.fullName,
-      createdAt: user.createdAt,
-    },
-  });
-});
-
-app.post('/api/auth/demo', (_req: Request, res: Response) => {
-  const demoId = 'usr_demo_workspace';
-  const demoEmail = 'maya.lin@skillsync.demo';
-  const demoName = 'Maya Lin';
-  const token = signToken({ sub: demoId, email: demoEmail, fullName: demoName, isDemo: true });
-  res.json({
-    token,
-    user: {
-      id: demoId,
-      email: demoEmail,
-      fullName: demoName,
-      isDemo: true,
-      createdAt: new Date().toISOString(),
-    },
-  });
-});
-
-app.post('/api/auth/request-reset', (req: Request, res: Response) => {
-  const { email } = req.body ?? {};
-  if (!isValidEmail(email)) {
-    res.status(400).json({ error: 'Please provide a valid email address.' });
-    return;
-  }
-  const normalizedEmail = email.trim().toLowerCase();
-  const user = usersByEmail.get(normalizedEmail);
-  if (!user) {
-    res.status(404).json({ error: 'No account found with that email address in this session.' });
-    return;
-  }
-  const code = String(crypto.randomInt(100000, 999999));
-  resetCodesByEmail.set(normalizedEmail, {
-    code,
-    expiresAt: Date.now() + 10 * 60 * 1000,
-  });
-  res.json({
-    message: 'Verification code generated. Enter the 6-digit code below to set a new password.',
-    previewVerificationCode: code,
-  });
-});
-
-app.post('/api/auth/confirm-reset', (req: Request, res: Response) => {
-  const { email, code, newPassword } = req.body ?? {};
-  if (!isValidEmail(email)) {
-    res.status(400).json({ error: 'Valid email is required.' });
-    return;
-  }
-  if (typeof code !== 'string' || code.trim().length !== 6) {
-    res.status(400).json({ error: 'Enter the 6-digit verification code.' });
-    return;
-  }
-  if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
-    res.status(400).json({ error: 'New password must be 8–128 characters.' });
-    return;
-  }
-  const normalizedEmail = email.trim().toLowerCase();
-  const record = resetCodesByEmail.get(normalizedEmail);
-  const user = usersByEmail.get(normalizedEmail);
-  if (!record || !user || record.expiresAt < Date.now() || record.code !== code.trim()) {
-    res.status(400).json({ error: 'Invalid or expired verification code.' });
-    return;
-  }
-  const { hash, salt } = hashPassword(newPassword);
-  user.passwordHash = hash;
-  user.salt = salt;
-  resetCodesByEmail.delete(normalizedEmail);
-  res.json({ message: 'Password updated successfully. You can now sign in.' });
-});
-
-app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
-  res.json({ user: req.authUser });
-});
-
-app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res: Response) => {
-  if (req.rawToken) {
-    revokedTokens.add(req.rawToken);
-  }
-  res.json({ ok: true });
-});
+}
 
 // ============================================================================
 // Health / AI Capability Status
@@ -325,13 +318,16 @@ app.get('/api/status', (_req: Request, res: Response) => {
 });
 
 // ============================================================================
-// Resume Upload & AI Extraction
+// Resume Upload & AI Extraction (Protected by Supabase JWT)
 // ============================================================================
 const resumeExtractionSchema = {
   type: Type.OBJECT,
   properties: {
     candidateName: { type: Type.STRING },
-    rawTextPreview: { type: Type.STRING, description: 'Clean plain-text summary of key resume sections (max 1500 chars)' },
+    rawTextPreview: {
+      type: Type.STRING,
+      description: 'Clean plain-text summary of key resume sections (max 1500 chars)',
+    },
     technicalSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
     programmingLanguages: { type: Type.ARRAY, items: { type: Type.STRING } },
     frameworks: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -405,7 +401,7 @@ app.post(
       next();
     });
   },
-  async (req: AuthedRequest, res: Response) => {
+  async (req: AuthRequest, res: Response) => {
     try {
       const file = req.file;
       const pastedText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
@@ -427,13 +423,15 @@ app.post(
         const ext = path.extname(file.originalname).toLowerCase();
         const isPdf = file.mimetype === 'application/pdf' || ext === '.pdf';
         const isDocx =
-          file.mimetype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+          file.mimetype ===
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
           ext === '.docx';
         const isTxt = file.mimetype === 'text/plain' || ext === '.txt';
 
         if (!isPdf && !isDocx && !isTxt) {
           res.status(400).json({
-            error: 'Unsupported file format. Please upload a PDF (.pdf), Word (.docx), or text (.txt) resume.',
+            error:
+              'Unsupported file format. Please upload a PDF (.pdf), Word (.docx), or text (.txt) resume.',
           });
           return;
         }
@@ -442,7 +440,9 @@ app.post(
           fileType = 'application/pdf';
           const header = file.buffer.subarray(0, 5).toString('ascii');
           if (header !== '%PDF-') {
-            res.status(400).json({ error: 'The uploaded file does not appear to be a valid PDF document.' });
+            res
+              .status(400)
+              .json({ error: 'The uploaded file does not appear to be a valid PDF document.' });
             return;
           }
           contents = {
@@ -462,7 +462,8 @@ app.post(
           const docText = result.value?.trim();
           if (!docText || docText.length < 20) {
             res.status(400).json({
-              error: 'Could not extract readable text from this DOCX file. Ensure it is not empty or password-protected.',
+              error:
+                'Could not extract readable text from this DOCX file. Ensure it is not empty or password-protected.',
             });
             return;
           }
@@ -495,7 +496,7 @@ app.post(
         },
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const parsed = parseGeminiJson<Record<string, unknown>>(response.text);
       res.json({
         extracted: {
           ...parsed,
@@ -505,7 +506,10 @@ app.post(
         },
       });
     } catch (err: unknown) {
-      const status = (err as { statusCode?: number; status?: number })?.statusCode || (err as { status?: number })?.status || 500;
+      const status =
+        (err as { statusCode?: number; status?: number })?.statusCode ||
+        (err as { status?: number })?.status ||
+        500;
       const message = err instanceof Error ? err.message : 'Failed to extract resume data.';
       res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
     }
@@ -595,12 +599,23 @@ const analysisSchema = {
             description:
               "Must be one of: 'Phase 1 – Foundation', 'Phase 2 – Skill Development', 'Phase 3 – Practical Application', 'Phase 4 – Job Readiness'",
           },
+          title: { type: Type.STRING },
           skillName: { type: Type.STRING },
+          description: { type: Type.STRING },
+          difficulty: {
+            type: Type.STRING,
+            description: "One of: 'Beginner', 'Intermediate', 'Advanced'",
+          },
+          gapStatus: {
+            type: Type.STRING,
+            description: "One of: 'missing', 'partial', 'matched'",
+          },
           priority: { type: Type.STRING, description: "One of: 'Critical', 'High', 'Medium'" },
           isMandatory: { type: Type.BOOLEAN },
           learningObjective: { type: Type.STRING },
           estimatedHours: { type: Type.INTEGER },
           practicalExercises: { type: Type.ARRAY, items: { type: Type.STRING } },
+          projectMilestones: { type: Type.ARRAY, items: { type: Type.STRING } },
           dependencies: { type: Type.ARRAY, items: { type: Type.STRING } },
           resourceTitle: { type: Type.STRING },
           resourcePlatform: { type: Type.STRING },
@@ -608,12 +623,17 @@ const analysisSchema = {
         },
         required: [
           'phase',
+          'title',
           'skillName',
+          'description',
+          'difficulty',
+          'gapStatus',
           'priority',
           'isMandatory',
           'learningObjective',
           'estimatedHours',
           'practicalExercises',
+          'projectMilestones',
           'dependencies',
           'resourceTitle',
           'resourcePlatform',
@@ -631,17 +651,33 @@ const analysisSchema = {
           platform: {
             type: Type.STRING,
             description:
-              "One of: 'freeCodeCamp', 'MDN Web Docs', 'W3Schools', 'Coursera', 'edX', 'Official Docs', 'GitHub'",
+              "One of: 'freeCodeCamp', 'MDN Web Docs', 'W3Schools', 'Coursera', 'edX', 'Official Docs', 'GitHub', 'GitHub Learning Lab'",
           },
           resourceType: {
             type: Type.STRING,
-            description: "One of: 'Documentation', 'Course', 'Interactive Guide', 'Reference', 'Repository'",
+            description:
+              "One of: 'Documentation', 'Course', 'Tutorial', 'Video', 'Interactive Guide', 'Reference', 'Repository'",
           },
-          difficulty: { type: Type.STRING, description: "One of: 'Beginner', 'Intermediate', 'Advanced'" },
+          difficulty: {
+            type: Type.STRING,
+            description: "One of: 'Beginner', 'Intermediate', 'Advanced'",
+          },
           estimatedTime: { type: Type.STRING },
+          description: { type: Type.STRING },
+          reason: { type: Type.STRING },
           url: { type: Type.STRING },
         },
-        required: ['skillName', 'title', 'platform', 'resourceType', 'difficulty', 'estimatedTime', 'url'],
+        required: [
+          'skillName',
+          'title',
+          'platform',
+          'resourceType',
+          'difficulty',
+          'estimatedTime',
+          'description',
+          'reason',
+          'url',
+        ],
       },
     },
     projects: {
@@ -652,19 +688,28 @@ const analysisSchema = {
           title: { type: Type.STRING },
           description: { type: Type.STRING },
           skillsCovered: { type: Type.ARRAY, items: { type: Type.STRING } },
-          difficulty: { type: Type.STRING, description: "One of: 'Beginner', 'Intermediate', 'Advanced'" },
+          technologies: { type: Type.ARRAY, items: { type: Type.STRING } },
+          difficulty: {
+            type: Type.STRING,
+            description: "One of: 'Beginner', 'Intermediate', 'Advanced'",
+          },
           estimatedDuration: { type: Type.STRING },
+          whyRecommended: { type: Type.STRING },
           expectedOutcome: { type: Type.STRING },
           milestones: { type: Type.ARRAY, items: { type: Type.STRING } },
+          resourceUrl: { type: Type.STRING },
         },
         required: [
           'title',
           'description',
           'skillsCovered',
+          'technologies',
           'difficulty',
           'estimatedDuration',
+          'whyRecommended',
           'expectedOutcome',
           'milestones',
+          'resourceUrl',
         ],
       },
     },
@@ -683,7 +728,7 @@ const analysisSchema = {
   ],
 };
 
-app.post('/api/analysis/run', requireAuth, async (req: AuthedRequest, res: Response) => {
+app.post('/api/analysis/run', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { resumeData, jobInput, weights } = req.body ?? {};
     if (!resumeData || !jobInput) {
@@ -707,9 +752,21 @@ RULES:
    - "partial": Skill appears only as a bare keyword without depth/project context, OR candidate has a closely related technology (e.g. MySQL when PostgreSQL is required, or JavaScript when TypeScript is needed) that transfers partially.
    - "missing": No evidence in the resume.
 4. For detectedProficiency: ONLY state a proficiency observation when directly evidenced in projects/experience (otherwise return empty string ""). Never fabricate verified expertise.
-5. Generate a 4-phase personalized learning roadmap prioritizing mandatory missing/partial skills first, considering dependencies (e.g. TypeScript before Next.js App Router).
-6. For resources, use ONLY real, canonical official documentation or well-known platform landing URLs (e.g., https://react.dev/learn, https://www.typescriptlang.org/docs/, https://developer.mozilla.org/en-US/docs/Web/JavaScript, https://www.freecodecamp.org/learn, https://docs.python.org/3/, https://www.coursera.org/, https://www.edx.org/, https://github.com/topics/...). Never invent fake deep-links.
-7. Generate 2-3 high-signal portfolio project recommendations that directly close the candidate's missing/partial skill gaps, each with concrete implementation milestones.
+5. ROADMAP REQUIREMENT (CRITICAL):
+   - If there are ANY "missing" or "partial" skills, you MUST generate a personalized, non-empty 4-phase learning roadmap covering every missing and partial skill, prioritized by job importance (mandatory before preferred), current proficiency, resume evidence, and skill dependencies.
+   - Do NOT create beginner-level tasks for already "matched" skills.
+   - Phase 1 – Foundation: Essential concepts, fundamentals, and beginner exercises for missing foundational skills.
+   - Phase 2 – Skill Development: Structured tutorials, technical exercises, and intermediate challenges for missing/partial skills (especially partial skills needing deeper applied proof).
+   - Phase 3 – Practical Application: Real build tasks and portfolio-ready project milestones applying the missing/partial skills.
+   - Phase 4 – Job Readiness: Technical interview preparation, skill assessment exercises, and resume/portfolio proof updates tailored to the target role.
+   - Never duplicate the same skill in the same phase. Provide realistic positive integer estimatedHours for each task.
+   - ONLY if ALL skills are "matched" (zero missing and zero partial), return an empty roadmap array [].
+6. RESOURCES REQUIREMENT (CRITICAL):
+   - If there are ANY "missing" or "partial" skills, recommend 1–2 reliable learning resources for EVERY missing and partial skill (covering Official Docs, MDN Web Docs, freeCodeCamp, Coursera, edX, W3Schools, GitHub / GitHub Learning Lab) with description, reason, difficulty, estimatedTime, resourceType ('Documentation' | 'Course' | 'Tutorial' | 'Video'), and canonical official URLs. Never invent fake course titles or deep links.
+   - If ALL skills are matched, still provide optional advanced learning & interview prep resources.
+7. PORTFOLIO PROJECTS REQUIREMENT (CRITICAL):
+   - Generate 2–3 high-signal portfolio project recommendations tailored to the target job role and the candidate's missing/partial skills (or advanced stretch projects if already matched).
+   - Include technologies required, whyRecommended (explicitly naming the missing/partial skills it demonstrates), concrete implementation milestones, expectedOutcome, and a relevant GitHub or official docs resourceUrl.
 
 CANDIDATE RESUME DATA:
 ${JSON.stringify(resumeData, null, 2)}
@@ -729,7 +786,7 @@ ${JSON.stringify(jobInput, null, 2)}
       },
     });
 
-    const raw = JSON.parse((response.text ?? '{}').trim());
+    const raw = parseGeminiJson<Record<string, any>>(response.text);
     const skills = Array.isArray(raw.skills) ? raw.skills : [];
 
     // Deterministic weighted score calculation
@@ -742,10 +799,13 @@ ${JSON.stringify(jobInput, null, 2)}
     let preferredPartial = 0;
     let preferredMissing = 0;
 
-    const normalizedSkills = skills.map((s: Record<string, unknown>, idx: number) => {
-      const importance = s.importance === 'preferred' ? 'preferred' : 'mandatory';
-      const status =
-        s.status === 'matched' || s.status === 'partial' || s.status === 'missing' ? s.status : 'missing';
+    const normalizedSkills: AnalyzedSkill[] = skills.map((s: Record<string, unknown>, idx: number) => {
+      const importance: AnalyzedSkill['importance'] =
+        s.importance === 'preferred' ? 'preferred' : 'mandatory';
+      const status: AnalyzedSkill['status'] =
+        s.status === 'matched' || s.status === 'partial' || s.status === 'missing'
+          ? s.status
+          : 'missing';
       const weight = importance === 'mandatory' ? mandatoryWeight : preferredWeight;
       totalWeight += weight;
 
@@ -762,8 +822,17 @@ ${JSON.stringify(jobInput, null, 2)}
         else preferredMissing += 1;
       }
 
-      const validCategories = ['Language', 'Framework', 'Tool & Cloud', 'Core Concept', 'Soft Skill'];
-      const category = validCategories.includes(String(s.category)) ? s.category : 'Core Concept';
+      const validCategories: AnalyzedSkill['category'][] = [
+        'Language',
+        'Framework',
+        'Tool & Cloud',
+        'Core Concept',
+        'Soft Skill',
+      ];
+      const rawCategory = String(s.category) as AnalyzedSkill['category'];
+      const category: AnalyzedSkill['category'] = validCategories.includes(rawCategory)
+        ? rawCategory
+        : 'Core Concept';
 
       return {
         id: `sk_${idx}_${crypto.randomBytes(3).toString('hex')}`,
@@ -782,72 +851,238 @@ ${JSON.stringify(jobInput, null, 2)}
       };
     });
 
-    const calculable = Boolean(raw.identifiableSkillsFound) && normalizedSkills.length > 0 && totalWeight > 0;
+    const calculable =
+      Boolean(raw.identifiableSkillsFound) && normalizedSkills.length > 0 && totalWeight > 0;
     const matchScore = calculable ? Math.round((earnedWeight / totalWeight) * 100) : null;
 
-    const validPhases = [
-      'Phase 1 – Foundation',
-      'Phase 2 – Skill Development',
-      'Phase 3 – Practical Application',
-      'Phase 4 – Job Readiness',
+    const validPriorities: RoadmapItem['priority'][] = ['Critical', 'High', 'Medium'];
+    const allowedDifficulties: LearningResource['difficulty'][] = [
+      'Beginner',
+      'Intermediate',
+      'Advanced',
     ];
 
-    const roadmap = (Array.isArray(raw.roadmap) ? raw.roadmap : []).map((item: Record<string, unknown>, idx: number) => {
-      const platform = String(item.resourcePlatform || 'Official Docs');
-      return {
-        id: `rm_${idx}_${crypto.randomBytes(3).toString('hex')}`,
-        phase: validPhases.includes(String(item.phase)) ? item.phase : 'Phase 1 – Foundation',
-        skillName: String(item.skillName || 'Core Skill'),
-        priority: ['Critical', 'High', 'Medium'].includes(String(item.priority)) ? item.priority : 'High',
-        isMandatory: Boolean(item.isMandatory),
-        learningObjective: String(item.learningObjective || ''),
-        estimatedHours: Math.max(1, Number(item.estimatedHours) || 6),
-        practicalExercises: Array.isArray(item.practicalExercises) ? item.practicalExercises.map(String) : [],
-        dependencies: Array.isArray(item.dependencies) ? item.dependencies.map(String) : [],
-        resourceTitle: String(item.resourceTitle || `${item.skillName} Official Guide`),
-        resourcePlatform: platform,
-        resourceUrl: sanitizeHttpsUrl(item.resourceUrl, platform),
-        completed: false,
-      };
-    });
+    const normalizeRoadmapItems = (rawItems: unknown[]): RoadmapItem[] => {
+      const seen = new Set<string>();
+      const matchedLower = new Set(
+        normalizedSkills
+          .filter((s) => s.status === 'matched')
+          .map((s) => s.name.toLowerCase())
+      );
+      const skillLookup = new Map(
+        normalizedSkills.map((s) => [s.name.toLowerCase(), s])
+      );
 
-    const allowedPlatforms = ['freeCodeCamp', 'MDN Web Docs', 'W3Schools', 'Coursera', 'edX', 'Official Docs', 'GitHub'];
-    const resources = (Array.isArray(raw.resources) ? raw.resources : []).map(
-      (r: Record<string, unknown>, idx: number) => {
-        const platform = allowedPlatforms.includes(String(r.platform)) ? String(r.platform) : 'Official Docs';
-        return {
-          id: `res_${idx}_${crypto.randomBytes(3).toString('hex')}`,
-          skillName: String(r.skillName || ''),
-          title: String(r.title || 'Learning Resource'),
-          platform,
-          resourceType: ['Documentation', 'Course', 'Interactive Guide', 'Reference', 'Repository'].includes(
-            String(r.resourceType)
-          )
-            ? r.resourceType
-            : 'Documentation',
-          difficulty: ['Beginner', 'Intermediate', 'Advanced'].includes(String(r.difficulty))
-            ? r.difficulty
-            : 'Intermediate',
-          estimatedTime: String(r.estimatedTime || '4-6 hours'),
-          url: sanitizeHttpsUrl(r.url, platform),
-        };
+      const items: RoadmapItem[] = [];
+      for (let idx = 0; idx < rawItems.length; idx++) {
+        const item = (rawItems[idx] || {}) as Record<string, unknown>;
+        const skillName = String(item.skillName || 'Core Skill').trim();
+        const phase = normalizePhase(item.phase);
+        const dedupeKey = `${phase}::${skillName.toLowerCase()}`;
+        if (seen.has(dedupeKey)) continue;
+
+        const matchedSkill = skillLookup.get(skillName.toLowerCase());
+        const rawDiff = String(item.difficulty) as LearningResource['difficulty'];
+        const inferredDifficulty: LearningResource['difficulty'] = allowedDifficulties.includes(
+          rawDiff
+        )
+          ? rawDiff
+          : phase === 'Phase 1 – Foundation'
+            ? 'Beginner'
+            : phase === 'Phase 4 – Job Readiness'
+              ? 'Advanced'
+              : 'Intermediate';
+
+        // Skip unnecessary beginner-level tasks for already matched skills
+        if (
+          matchedLower.has(skillName.toLowerCase()) &&
+          (phase === 'Phase 1 – Foundation' || inferredDifficulty === 'Beginner')
+        ) {
+          continue;
+        }
+
+        seen.add(dedupeKey);
+        const platform = String(item.resourcePlatform || 'Official Docs');
+        const rawPriority = String(item.priority) as RoadmapItem['priority'];
+        const rawGap = String(item.gapStatus || matchedSkill?.status || 'missing');
+        const gapStatus: RoadmapItem['gapStatus'] =
+          rawGap === 'matched' || rawGap === 'partial' || rawGap === 'missing'
+            ? rawGap
+            : 'missing';
+
+        const hoursNum = Number(item.estimatedHours);
+        const estimatedHours =
+          Number.isFinite(hoursNum) && hoursNum > 0 ? Math.round(hoursNum) : 6;
+
+        items.push({
+          id: `rm_${idx}_${crypto.randomBytes(3).toString('hex')}`,
+          phase,
+          title: String(
+            item.title ||
+              (phase === 'Phase 1 – Foundation'
+                ? `${skillName} Fundamentals & Core Concepts`
+                : phase === 'Phase 2 – Skill Development'
+                  ? `Applied ${skillName} Skill Drills`
+                  : phase === 'Phase 3 – Practical Application'
+                    ? `${skillName} Practical Project Build`
+                    : `${skillName} Interview & Portfolio Readiness`)
+          ),
+          skillName,
+          description: String(
+            item.description ||
+              matchedSkill?.gapExplanation ||
+              matchedSkill?.whyItMatters ||
+              ''
+          ),
+          difficulty: inferredDifficulty,
+          gapStatus,
+          priority: validPriorities.includes(rawPriority)
+            ? rawPriority
+            : matchedSkill?.importance === 'mandatory'
+              ? 'High'
+              : 'Medium',
+          isMandatory:
+            typeof item.isMandatory === 'boolean'
+              ? item.isMandatory
+              : matchedSkill?.importance === 'mandatory',
+          learningObjective: String(
+            item.learningObjective ||
+              matchedSkill?.improvementAction ||
+              matchedSkill?.recommendedAcquisition ||
+              ''
+          ),
+          estimatedHours,
+          practicalExercises: Array.isArray(item.practicalExercises)
+            ? item.practicalExercises.map(String).filter(Boolean)
+            : [],
+          projectMilestones: Array.isArray(item.projectMilestones)
+            ? item.projectMilestones.map(String).filter(Boolean)
+            : [],
+          dependencies: Array.isArray(item.dependencies)
+            ? item.dependencies.map(String).filter(Boolean)
+            : [],
+          resourceTitle: String(item.resourceTitle || `${skillName} Guide`),
+          resourcePlatform: platform,
+          resourceUrl: sanitizeHttpsUrl(item.resourceUrl, platform, skillName),
+          completed: false,
+        });
       }
+      return items;
+    };
+
+    const gapSkills = normalizedSkills.filter(
+      (s) => s.status === 'missing' || s.status === 'partial'
+    );
+    let roadmap: RoadmapItem[] = normalizeRoadmapItems(
+      Array.isArray(raw.roadmap) ? raw.roadmap : []
     );
 
-    const projects = (Array.isArray(raw.projects) ? raw.projects : []).map(
-      (p: Record<string, unknown>, idx: number) => ({
-        id: `prj_${idx}_${crypto.randomBytes(3).toString('hex')}`,
-        title: String(p.title || 'Applied Skill Project'),
-        description: String(p.description || ''),
-        skillsCovered: Array.isArray(p.skillsCovered) ? p.skillsCovered.map(String) : [],
-        difficulty: ['Beginner', 'Intermediate', 'Advanced'].includes(String(p.difficulty))
-          ? p.difficulty
-          : 'Intermediate',
-        estimatedDuration: String(p.estimatedDuration || '1-2 weeks'),
-        expectedOutcome: String(p.expectedOutcome || ''),
-        milestones: Array.isArray(p.milestones) ? p.milestones.map(String) : [],
-      })
+    // If skill gaps exist but Gemini returned an empty roadmap on pass 1, run a focused roadmap pass
+    if (calculable && gapSkills.length > 0 && roadmap.length === 0) {
+      const focusedRoadmapPrompt = `
+Generate a personalized 4-phase learning roadmap for this candidate based strictly on their analyzed skill gaps.
+
+TARGET ROLE: ${String(jobInput.jobTitle || raw.resolvedJobTitle || 'Target Role')}
+CANDIDATE RESUME SUMMARY:
+${JSON.stringify(resumeData, null, 2)}
+
+MISSING & PARTIAL SKILLS (MUST ALL BE ADDRESSED):
+${JSON.stringify(gapSkills, null, 2)}
+
+RULES:
+- Cover every missing and partial skill above, ordered by mandatory importance, proficiency, and dependencies.
+- Do NOT create beginner tasks for skills not listed as missing/partial.
+- Include tasks across all 4 phases:
+  1. "Phase 1 – Foundation": Fundamentals & beginner exercises for missing foundational skills.
+  2. "Phase 2 – Skill Development": Structured tutorials & intermediate challenges for missing/partial skills.
+  3. "Phase 3 – Practical Application": Build practical projects applying the gap skills with concrete projectMilestones.
+  4. "Phase 4 – Job Readiness": Technical interview prep, assessments, and resume/portfolio proof updates.
+- Never duplicate the same skill in the same phase. Use valid canonical documentation URLs.
+`;
+      const retryResp = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: focusedRoadmapPrompt,
+        config: {
+          systemInstruction:
+            'You are a principal technical career architect. Output only valid JSON matching the schema.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              roadmap: analysisSchema.properties.roadmap,
+            },
+            required: ['roadmap'],
+          },
+        },
+      });
+      const retryParsed = parseGeminiJson<{ roadmap?: unknown[] }>(retryResp.text);
+      roadmap = normalizeRoadmapItems(
+        Array.isArray(retryParsed.roadmap) ? retryParsed.roadmap : []
+      );
+    }
+
+    let resources: LearningResource[] = normalizeResourcesList(
+      Array.isArray(raw.resources) ? raw.resources : [],
+      normalizedSkills
     );
+    let projects: ProjectRecommendation[] = normalizeProjectsList(
+      Array.isArray(raw.projects) ? raw.projects : [],
+      normalizedSkills
+    );
+
+    // If resources or projects came back empty for a calculable analysis, run a focused recommendations pass
+    if (calculable && (resources.length === 0 || projects.length === 0)) {
+      const targetRole = String(jobInput.jobTitle || raw.resolvedJobTitle || 'Target Role');
+      const focusSkills = gapSkills.length > 0 ? gapSkills : normalizedSkills;
+      const recPrompt = `
+Generate personalized learning resources and portfolio project recommendations for this candidate.
+
+TARGET ROLE: ${targetRole}
+CANDIDATE RESUME DATA:
+${JSON.stringify(resumeData, null, 2)}
+
+ANALYZED SKILLS (${gapSkills.length > 0 ? 'FOCUS ON MISSING & PARTIAL GAPS' : 'ALL MATCHED - PROVIDE ADVANCED DEPTH & PORTFOLIO ENHANCEMENT'}):
+${JSON.stringify(focusSkills, null, 2)}
+
+RULES:
+1. Recommend at least 1-2 reliable resources per missing/partial skill (using Official Docs, MDN Web Docs, freeCodeCamp, Coursera, edX, W3Schools, GitHub, GitHub Learning Lab) with real canonical URLs, short description, reason, difficulty, estimatedTime, and resourceType ('Documentation' | 'Course' | 'Tutorial' | 'Video'). Never fabricate deep links.
+2. Recommend 2-3 concrete portfolio projects tailored to ${targetRole} that demonstrate the candidate's missing/partial skills (or advanced enhancement if matched), including technologies, whyRecommended, milestones, expectedOutcome, and resourceUrl.
+`;
+      const recResp = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: recPrompt,
+        config: {
+          systemInstruction:
+            'You are a principal technical career architect. Output only valid JSON with real canonical learning resources and tailored portfolio projects.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              resources: analysisSchema.properties.resources,
+              projects: analysisSchema.properties.projects,
+            },
+            required: ['resources', 'projects'],
+          },
+        },
+      });
+      const recParsed = parseGeminiJson<{ resources?: unknown[]; projects?: unknown[] }>(
+        recResp.text
+      );
+      if (resources.length === 0) {
+        resources = normalizeResourcesList(
+          Array.isArray(recParsed.resources) ? recParsed.resources : [],
+          normalizedSkills
+        );
+      }
+      if (projects.length === 0) {
+        projects = normalizeProjectsList(
+          Array.isArray(recParsed.projects) ? recParsed.projects : [],
+          normalizedSkills
+        );
+      }
+    }
+
+    roadmap = syncRoadmapWithResources(roadmap, resources);
 
     const totalExtractedSkills =
       (resumeData.technicalSkills?.length || 0) +
@@ -855,12 +1090,14 @@ ${JSON.stringify(jobInput, null, 2)}
       (resumeData.frameworks?.length || 0) +
       (resumeData.toolsAndTechnologies?.length || 0);
 
-    const record = {
+    const record: SkillAnalysisRecord = {
       id: `anl_${crypto.randomUUID().slice(0, 12)}`,
       createdAt: new Date().toISOString(),
       jobTitle: String(jobInput.jobTitle || raw.resolvedJobTitle || 'Target Role'),
       companyName: String(jobInput.companyName || raw.resolvedCompanyName || ''),
-      experienceRequired: String(jobInput.experienceRequired || raw.resolvedExperienceRequired || ''),
+      experienceRequired: String(
+        jobInput.experienceRequired || raw.resolvedExperienceRequired || ''
+      ),
       isDemoSample: false,
       resumeSummary: {
         fileName: String(resumeData.fileName || 'resume'),
@@ -890,7 +1127,24 @@ ${JSON.stringify(jobInput, null, 2)}
         preferredMissing,
       },
       skills: normalizedSkills,
-      insights: raw.insights,
+      insights: {
+        overallAssessment: String(raw.insights?.overallAssessment || ''),
+        strongestAreas: Array.isArray(raw.insights?.strongestAreas)
+          ? raw.insights.strongestAreas.map(String)
+          : [],
+        importantMissingSkills: Array.isArray(raw.insights?.importantMissingSkills)
+          ? raw.insights.importantMissingSkills.map(String)
+          : [],
+        partiallyDemonstratedSkills: Array.isArray(raw.insights?.partiallyDemonstratedSkills)
+          ? raw.insights.partiallyDemonstratedSkills.map(String)
+          : [],
+        careerReadinessObservations: Array.isArray(raw.insights?.careerReadinessObservations)
+          ? raw.insights.careerReadinessObservations.map(String)
+          : [],
+        suggestedNextSteps: Array.isArray(raw.insights?.suggestedNextSteps)
+          ? raw.insights.suggestedNextSteps.map(String)
+          : [],
+      },
       roadmap,
       resources,
       projects,
@@ -898,10 +1152,311 @@ ${JSON.stringify(jobInput, null, 2)}
 
     res.json({ analysis: record });
   } catch (err: unknown) {
-    const status = (err as { statusCode?: number; status?: number })?.statusCode || (err as { status?: number })?.status || 500;
+    const status =
+      (err as { statusCode?: number; status?: number })?.statusCode ||
+      (err as { status?: number })?.status ||
+      500;
     const message = err instanceof Error ? err.message : 'Failed to run skill gap analysis.';
     res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
   }
+});
+
+// ============================================================================
+// Dedicated Roadmap Generation / Retry Endpoint (Protected by Supabase JWT)
+// ============================================================================
+app.post('/api/analysis/roadmap', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const { jobTitle, resumeSnapshot, skills, projects } = req.body ?? {};
+    if (!Array.isArray(skills) || skills.length === 0) {
+      res.status(400).json({ error: 'Analyzed skills are required to generate a roadmap.' });
+      return;
+    }
+
+    const typedSkills = skills as AnalyzedSkill[];
+    const gapSkills = typedSkills.filter(
+      (s) => s.status === 'missing' || s.status === 'partial'
+    );
+    if (gapSkills.length === 0) {
+      res.json({ roadmap: [] });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    const prompt = `
+Generate a personalized 4-phase learning roadmap for this candidate based strictly on their analyzed skill gaps.
+
+TARGET ROLE: ${String(jobTitle || 'Target Role')}
+CANDIDATE RESUME SNAPSHOT:
+${JSON.stringify(resumeSnapshot ?? {}, null, 2)}
+
+MISSING & PARTIAL SKILLS:
+${JSON.stringify(gapSkills, null, 2)}
+
+RECOMMENDED PROJECTS FOR CONTEXT:
+${JSON.stringify(Array.isArray(projects) ? projects : [], null, 2)}
+
+RULES:
+1. Cover every missing and partial skill above, ordered by mandatory importance, proficiency gap, resume evidence, and dependencies.
+2. Do NOT generate beginner-level tasks for already matched skills.
+3. Organize into the 4 phases:
+   - "Phase 1 – Foundation": Learn essential concepts, understand fundamentals, complete beginner exercises (missing foundational skills).
+   - "Phase 2 – Skill Development": Follow structured tutorials, practice technical exercises, complete intermediate challenges (missing & partial skills).
+   - "Phase 3 – Practical Application": Build practical projects using the missing/partial skills with concrete projectMilestones and portfolio outcomes.
+   - "Phase 4 – Job Readiness": Technical interview preparation, skill assessment exercises, and resume/portfolio updates.
+4. Provide title, skillName, description, difficulty, gapStatus, priority, isMandatory, learningObjective, positive integer estimatedHours, practicalExercises, projectMilestones, dependencies, resourceTitle, resourcePlatform, and real canonical documentation resourceUrl.
+5. Never duplicate the same skill in the same phase.
+`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        systemInstruction:
+          'You are a principal technical career architect. Generate an actionable, honest 4-phase learning roadmap strictly grounded in the provided skill gaps.',
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            roadmap: analysisSchema.properties.roadmap,
+          },
+          required: ['roadmap'],
+        },
+      },
+    });
+
+    const parsed = parseGeminiJson<{ roadmap?: unknown[] }>(response.text);
+    const rawItems = Array.isArray(parsed.roadmap) ? parsed.roadmap : [];
+    const validPriorities: RoadmapItem['priority'][] = ['Critical', 'High', 'Medium'];
+    const validDiffs: NonNullable<RoadmapItem['difficulty']>[] = [
+      'Beginner',
+      'Intermediate',
+      'Advanced',
+    ];
+    const matchedLower = new Set(
+      typedSkills.filter((s) => s.status === 'matched').map((s) => s.name.toLowerCase())
+    );
+    const skillLookup = new Map(typedSkills.map((s) => [s.name.toLowerCase(), s]));
+    const seen = new Set<string>();
+    const roadmap: RoadmapItem[] = [];
+
+    for (let idx = 0; idx < rawItems.length; idx++) {
+      const item = (rawItems[idx] || {}) as Record<string, unknown>;
+      const skillName = String(item.skillName || 'Core Skill').trim();
+      const phase = normalizePhase(item.phase);
+      const dedupeKey = `${phase}::${skillName.toLowerCase()}`;
+      if (seen.has(dedupeKey)) continue;
+
+      const matchedSkill = skillLookup.get(skillName.toLowerCase());
+      const rawDiff = String(item.difficulty) as NonNullable<RoadmapItem['difficulty']>;
+      const difficulty = validDiffs.includes(rawDiff)
+        ? rawDiff
+        : phase === 'Phase 1 – Foundation'
+          ? 'Beginner'
+          : phase === 'Phase 4 – Job Readiness'
+            ? 'Advanced'
+            : 'Intermediate';
+
+      if (
+        matchedLower.has(skillName.toLowerCase()) &&
+        (phase === 'Phase 1 – Foundation' || difficulty === 'Beginner')
+      ) {
+        continue;
+      }
+
+      seen.add(dedupeKey);
+      const platform = String(item.resourcePlatform || 'Official Docs');
+      const rawPriority = String(item.priority) as RoadmapItem['priority'];
+      const rawGap = String(item.gapStatus || matchedSkill?.status || 'missing');
+      const gapStatus: RoadmapItem['gapStatus'] =
+        rawGap === 'matched' || rawGap === 'partial' || rawGap === 'missing'
+          ? rawGap
+          : 'missing';
+      const hoursNum = Number(item.estimatedHours);
+      const estimatedHours =
+        Number.isFinite(hoursNum) && hoursNum > 0 ? Math.round(hoursNum) : 6;
+
+      roadmap.push({
+        id: `rm_${idx}_${crypto.randomBytes(3).toString('hex')}`,
+        phase,
+        title: String(
+          item.title ||
+            (phase === 'Phase 1 – Foundation'
+              ? `${skillName} Fundamentals & Core Concepts`
+              : phase === 'Phase 2 – Skill Development'
+                ? `Applied ${skillName} Skill Drills`
+                : phase === 'Phase 3 – Practical Application'
+                  ? `${skillName} Practical Project Build`
+                  : `${skillName} Interview & Portfolio Readiness`)
+        ),
+        skillName,
+        description: String(
+          item.description ||
+            matchedSkill?.gapExplanation ||
+            matchedSkill?.whyItMatters ||
+            ''
+        ),
+        difficulty,
+        gapStatus,
+        priority: validPriorities.includes(rawPriority)
+          ? rawPriority
+          : matchedSkill?.importance === 'mandatory'
+            ? 'High'
+            : 'Medium',
+        isMandatory:
+          typeof item.isMandatory === 'boolean'
+            ? item.isMandatory
+            : matchedSkill?.importance === 'mandatory',
+        learningObjective: String(
+          item.learningObjective ||
+            matchedSkill?.improvementAction ||
+            matchedSkill?.recommendedAcquisition ||
+            ''
+        ),
+        estimatedHours,
+        practicalExercises: Array.isArray(item.practicalExercises)
+          ? item.practicalExercises.map(String).filter(Boolean)
+          : [],
+        projectMilestones: Array.isArray(item.projectMilestones)
+          ? item.projectMilestones.map(String).filter(Boolean)
+          : [],
+        dependencies: Array.isArray(item.dependencies)
+          ? item.dependencies.map(String).filter(Boolean)
+          : [],
+        resourceTitle: String(item.resourceTitle || `${skillName} Guide`),
+        resourcePlatform: platform,
+        resourceUrl: sanitizeHttpsUrl(item.resourceUrl, platform, skillName),
+        completed: false,
+      });
+    }
+
+    if (roadmap.length === 0) {
+      res.status(502).json({
+        error: 'Could not generate roadmap modules for the identified skill gaps. Please retry.',
+      });
+      return;
+    }
+
+    res.json({ roadmap });
+  } catch (err: unknown) {
+    const status =
+      (err as { statusCode?: number; status?: number })?.statusCode ||
+      (err as { status?: number })?.status ||
+      500;
+    const message = err instanceof Error ? err.message : 'Failed to generate learning roadmap.';
+    res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
+  }
+});
+
+// ============================================================================
+// Dedicated Recommendations & Portfolio Projects Endpoint (Protected by Supabase JWT)
+// ============================================================================
+app.post('/api/analysis/recommendations', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const { jobTitle, resumeSnapshot, skills } = req.body ?? {};
+    if (!Array.isArray(skills) || skills.length === 0) {
+      res.status(400).json({
+        error: 'Analyzed skills are required to generate learning resources and project recommendations.',
+      });
+      return;
+    }
+
+    const typedSkills = skills as AnalyzedSkill[];
+    const gapSkills = typedSkills.filter(
+      (s) => s.status === 'missing' || s.status === 'partial'
+    );
+    const targetRole = String(jobTitle || 'Target Role');
+    const focusSkills = gapSkills.length > 0 ? gapSkills : typedSkills;
+
+    const ai = getGeminiClient();
+    const prompt = `
+Generate personalized learning resources and portfolio project recommendations based strictly on the analyzed skills below.
+
+TARGET ROLE: ${targetRole}
+CANDIDATE RESUME SNAPSHOT:
+${JSON.stringify(resumeSnapshot ?? {}, null, 2)}
+
+${
+  gapSkills.length > 0
+    ? 'MISSING & PARTIAL SKILLS TO ADDRESS (PRIORITIZE MANDATORY GAPS FIRST):'
+    : 'ALL IDENTIFIED SKILLS MATCHED — PROVIDE OPTIONAL ADVANCED LEARNING RESOURCES, INTERVIEW PREP, AND PORTFOLIO ENHANCEMENT PROJECTS:'
+}
+${JSON.stringify(focusSkills, null, 2)}
+
+RULES:
+1. For every missing or partially matched skill (or top matched skills if aligned), recommend 1–2 reliable learning resources from Official Docs, freeCodeCamp, MDN Web Docs, Coursera, edX, W3Schools, GitHub, or GitHub Learning Lab.
+2. Each resource must include title, skillName, platform, resourceType ('Documentation' | 'Course' | 'Tutorial' | 'Video' | 'Interactive Guide' | 'Reference' | 'Repository'), difficulty ('Beginner' | 'Intermediate' | 'Advanced'), estimatedTime, description, reason, and a real canonical URL (never fabricate deep links).
+3. Recommend 2–4 portfolio project recommendations tailored to ${targetRole} that help demonstrate the candidate's missing/partial skills (or advanced portfolio enhancement if aligned). Include title, description, skillsCovered, technologies, difficulty, estimatedDuration, whyRecommended, expectedOutcome, concrete implementation milestones, and resourceUrl.
+4. Never return duplicate resources or duplicate projects.
+`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        systemInstruction:
+          'You are a principal technical career architect. Output only valid JSON containing verified canonical learning resources and tailored portfolio projects.',
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            resources: analysisSchema.properties.resources,
+            projects: analysisSchema.properties.projects,
+          },
+          required: ['resources', 'projects'],
+        },
+      },
+    });
+
+    const parsed = parseGeminiJson<{ resources?: unknown[]; projects?: unknown[] }>(response.text);
+    const resources = normalizeResourcesList(
+      Array.isArray(parsed.resources) ? parsed.resources : [],
+      typedSkills
+    );
+    const projects = normalizeProjectsList(
+      Array.isArray(parsed.projects) ? parsed.projects : [],
+      typedSkills
+    );
+
+    if (resources.length === 0 && projects.length === 0) {
+      res.status(502).json({
+        error: 'Could not generate resources or project recommendations. Please retry.',
+      });
+      return;
+    }
+
+    res.json({ resources, projects });
+  } catch (err: unknown) {
+    const status =
+      (err as { statusCode?: number; status?: number })?.statusCode ||
+      (err as { status?: number })?.status ||
+      500;
+    const message =
+      err instanceof Error ? err.message : 'Failed to generate recommendations.';
+    res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
+  }
+});
+
+// Ensure unmatched /api/* requests never fall through to SPA HTML fallback
+app.use('/api', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+// Ensure Express middleware errors on /api/* (e.g., payload limits, malformed JSON) always return JSON
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  if (req.path.startsWith('/api')) {
+    const status =
+      (err as { statusCode?: number; status?: number })?.statusCode ||
+      (err as { status?: number })?.status ||
+      500;
+    const message = err instanceof Error ? err.message : 'Unexpected server error.';
+    res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
+    return;
+  }
+  next(err);
 });
 
 // ============================================================================

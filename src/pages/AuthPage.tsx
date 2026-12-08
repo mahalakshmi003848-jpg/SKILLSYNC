@@ -1,45 +1,26 @@
 import React, { useState } from 'react';
-import { ArrowLeft, Eye, EyeOff, KeyRound, Lock, Mail, User } from 'lucide-react';
+import { ArrowLeft, Eye, EyeOff, Loader2, Lock, Mail, ShieldCheck, User } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { supabase } from '../lib/supabase';
 
 type AuthMode = 'login' | 'register' | 'reset';
 
 export function AuthPage() {
-  const { navigate, loginWithToken, pushToast } = useWorkspace();
+  const { navigate, loadingWorkspace, pushToast } = useWorkspace();
   const [mode, setMode] = useState<AuthMode>('login');
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  // Password reset state
-  const [resetRequested, setResetRequested] = useState(false);
-  const [resetCode, setResetCode] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [previewCodeHint, setPreviewCodeHint] = useState<string | null>(null);
-
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  const handleDemoAccess = async () => {
-    setSubmitting(true);
-    setErrorMsg(null);
-    try {
-      const res = await fetch('/api/auth/demo', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not start demo session.');
-      loginWithToken(data.token, data.user);
-      pushToast('success', 'Entered Demo Workspace as Maya Lin.');
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to start demo workspace.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    setInfoMsg(null);
 
     const trimmedEmail = email.trim();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
@@ -56,69 +37,50 @@ export function AuthPage() {
         if (password.length < 8) {
           throw new Error('Password must be at least 8 characters long.');
         }
-        const res = await fetch('/api/auth/register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fullName: fullName.trim(), email: trimmedEmail, password }),
+
+        const { data, error } = await supabase.auth.signUp({
+          email: trimmedEmail,
+          password,
+          options: {
+            data: { full_name: fullName.trim() },
+            emailRedirectTo: window.location.origin,
+          },
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Registration failed.');
-        loginWithToken(data.token, data.user);
-        pushToast('success', 'Account created. Let us tailor your career profile.');
+        if (error) throw error;
+
+        if (data.session) {
+          pushToast('success', 'Account created. Let us calibrate your profile.');
+        } else {
+          setInfoMsg(
+            'Account created! Check your email inbox to confirm your address, then sign in.'
+          );
+          setMode('login');
+        }
       } else if (mode === 'login') {
         if (!password) {
           throw new Error('Please enter your password.');
         }
-        const res = await fetch('/api/auth/login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: trimmedEmail, password }),
+        const { error } = await supabase.auth.signInWithPassword({
+          email: trimmedEmail,
+          password,
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Invalid credentials.');
-        loginWithToken(data.token, data.user);
-        pushToast('success', `Welcome back, ${data.user.fullName}.`);
+        if (error) throw error;
+        pushToast('success', 'Signed in to SkillSync AI.');
       } else if (mode === 'reset') {
-        if (!resetRequested) {
-          const res = await fetch('/api/auth/request-reset', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: trimmedEmail }),
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'Could not request password reset.');
-          setResetRequested(true);
-          setPreviewCodeHint(data.previewVerificationCode || null);
-          pushToast('info', 'Verification code generated.');
-        } else {
-          if (newPassword.length < 8) {
-            throw new Error('New password must be at least 8 characters.');
-          }
-          const res = await fetch('/api/auth/confirm-reset', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              email: trimmedEmail,
-              code: resetCode.trim(),
-              newPassword,
-            }),
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'Could not update password.');
-          pushToast('success', 'Password updated. Sign in with your new password.');
-          setMode('login');
-          setResetRequested(false);
-          setResetCode('');
-          setNewPassword('');
-          setPreviewCodeHint(null);
-        }
+        const { error } = await supabase.auth.resetPasswordForEmail(trimmedEmail, {
+          redirectTo: window.location.origin,
+        });
+        if (error) throw error;
+        setInfoMsg('Password reset link sent to your email if an account exists.');
       }
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Request failed.');
+      setErrorMsg(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
       setSubmitting(false);
     }
   };
+
+  const busy = submitting || loadingWorkspace;
 
   return (
     <div className="min-h-screen bg-[var(--bg-main)] text-[var(--text-primary)] flex flex-col">
@@ -146,7 +108,7 @@ export function AuthPage() {
                 Measure readiness before you apply.
               </h1>
               <p className="mt-3 text-sm text-[var(--text-secondary)] leading-relaxed">
-                Upload a PDF or DOCX resume, benchmark against real role descriptions, and follow a structured 4-phase learning path.
+                Upload a PDF or DOCX resume, benchmark against real role descriptions, and sync your 4-phase learning roadmap with Supabase.
               </p>
 
               <div className="mt-8 space-y-4 border-t border-[var(--border-subtle)] pt-6 text-sm">
@@ -165,18 +127,11 @@ export function AuthPage() {
               </div>
             </div>
 
-            <div className="mt-8 pt-6 border-t border-[var(--border-subtle)]">
-              <p className="text-xs text-[var(--text-secondary)] mb-3">
-                Want to inspect the workspace immediately without registering?
-              </p>
-              <button
-                type="button"
-                onClick={handleDemoAccess}
-                disabled={submitting}
-                className="w-full py-2.5 px-4 rounded-lg border border-[#A78BFA]/40 bg-[#A78BFA]/10 text-sm font-medium text-[#A78BFA] hover:bg-[#A78BFA]/15 transition-colors disabled:opacity-50"
-              >
-                Explore Demo Workspace
-              </button>
+            <div className="mt-8 pt-6 border-t border-[var(--border-subtle)] flex items-start gap-2.5 text-xs text-[var(--text-secondary)]">
+              <ShieldCheck className="w-4 h-4 text-[#34D399] shrink-0 mt-0.5" />
+              <span>
+                Authenticated via Supabase Auth with row-level data isolation per user.
+              </span>
             </div>
           </div>
 
@@ -188,7 +143,7 @@ export function AuthPage() {
                 onClick={() => {
                   setMode('login');
                   setErrorMsg(null);
-                  setResetRequested(false);
+                  setInfoMsg(null);
                 }}
                 className={`px-4 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
                   mode === 'login'
@@ -203,7 +158,7 @@ export function AuthPage() {
                 onClick={() => {
                   setMode('register');
                   setErrorMsg(null);
-                  setResetRequested(false);
+                  setInfoMsg(null);
                 }}
                 className={`px-4 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
                   mode === 'register'
@@ -226,13 +181,19 @@ export function AuthPage() {
               {mode === 'login'
                 ? 'Access your saved analyses, skill gaps, and roadmap progress.'
                 : mode === 'register'
-                  ? 'Start with a clean workspace and personalized role calibration.'
-                  : 'Verify your account email to set a new password.'}
+                  ? 'Register with Supabase Auth to store your career intelligence history.'
+                  : 'Enter your email address to receive a password reset link.'}
             </p>
 
             {errorMsg && (
               <div className="mt-5 rounded-lg border border-[#FB7185]/35 bg-[#FB7185]/10 px-4 py-3 text-sm text-[#FB7185]">
                 {errorMsg}
+              </div>
+            )}
+
+            {infoMsg && (
+              <div className="mt-5 rounded-lg border border-[#34D399]/35 bg-[#34D399]/10 px-4 py-3 text-sm text-[#34D399]">
+                {infoMsg}
               </div>
             )}
 
@@ -287,6 +248,7 @@ export function AuthPage() {
                         onClick={() => {
                           setMode('reset');
                           setErrorMsg(null);
+                          setInfoMsg(null);
                         }}
                         className="text-xs text-[#A78BFA] hover:text-[#818CF8] transition-colors"
                       >
@@ -317,72 +279,21 @@ export function AuthPage() {
                 </div>
               )}
 
-              {mode === 'reset' && resetRequested && (
-                <>
-                  {previewCodeHint && (
-                    <div className="rounded-lg border border-[#60A5FA]/30 bg-[#60A5FA]/10 px-4 py-3 text-xs text-[#60A5FA]">
-                      Preview verification code: <span className="font-mono-metric font-semibold">{previewCodeHint}</span>
-                    </div>
-                  )}
-                  <div>
-                    <label htmlFor="reset-code" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-                      6-Digit Verification Code
-                    </label>
-                    <div className="relative">
-                      <KeyRound className="w-4 h-4 text-[var(--text-secondary)] absolute left-3.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        id="reset-code"
-                        type="text"
-                        value={resetCode}
-                        onChange={(e) => setResetCode(e.target.value)}
-                        placeholder="123456"
-                        className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-main)] pl-10 pr-4 py-2.5 text-sm font-mono-metric text-[var(--text-primary)] focus:outline-none focus:border-[#A78BFA]"
-                        required
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label htmlFor="new-password" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-                      New Password
-                    </label>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-[var(--text-secondary)] absolute left-3.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        id="new-password"
-                        type={showPassword ? 'text' : 'password'}
-                        value={newPassword}
-                        onChange={(e) => setNewPassword(e.target.value)}
-                        placeholder="Minimum 8 characters"
-                        className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-main)] pl-10 pr-11 py-2.5 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[#A78BFA]"
-                        required
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword((prev) => !prev)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      >
-                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                  </div>
-                </>
-              )}
-
               <button
                 type="submit"
-                disabled={submitting}
-                className="w-full py-2.5 px-4 rounded-lg bg-[#A78BFA] text-[#09090D] text-sm font-semibold hover:bg-[#818CF8] transition-colors disabled:opacity-50"
+                disabled={busy}
+                className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-[#A78BFA] text-[#09090D] text-sm font-semibold hover:bg-[#818CF8] transition-colors disabled:opacity-50"
               >
-                {submitting
-                  ? 'Processing...'
-                  : mode === 'login'
-                    ? 'Sign In'
-                    : mode === 'register'
-                      ? 'Create Account'
-                      : resetRequested
-                        ? 'Confirm New Password'
-                        : 'Send Verification Code'}
+                {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>
+                  {busy
+                    ? 'Processing...'
+                    : mode === 'login'
+                      ? 'Sign In'
+                      : mode === 'register'
+                        ? 'Create Account'
+                        : 'Send Password Reset Email'}
+                </span>
               </button>
 
               {mode === 'reset' && (
@@ -390,8 +301,8 @@ export function AuthPage() {
                   type="button"
                   onClick={() => {
                     setMode('login');
-                    setResetRequested(false);
                     setErrorMsg(null);
+                    setInfoMsg(null);
                   }}
                   className="w-full text-center text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] pt-1"
                 >

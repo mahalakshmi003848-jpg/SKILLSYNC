@@ -13,8 +13,8 @@ import {
   X,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { supabase } from '../lib/supabase';
 import {
-  DEMO_ANALYSIS_RECORD,
   SAMPLE_JOB_DESCRIPTIONS,
   SAMPLE_RESUME,
 } from '../data/samples';
@@ -44,6 +44,47 @@ type SkillArrayField =
   | 'toolsAndTechnologies'
   | 'softSkills';
 
+async function parseJsonApiResponse<T>(
+  response: Response,
+  fallbackError: string
+): Promise<T> {
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const rawText = await response.text();
+  const trimmed = rawText.trimStart();
+  const looksLikeHtml =
+    contentType.includes('text/html') ||
+    trimmed.toLowerCase().startsWith('<!doctype') ||
+    trimmed.toLowerCase().startsWith('<html');
+
+  if (looksLikeHtml) {
+    throw new Error(
+      `API endpoint returned HTML instead of JSON (HTTP ${response.status}). Check that the backend API server is active or refresh your session and try again.`
+    );
+  }
+
+  let parsed: (T & { error?: string }) | null = null;
+  if (trimmed.length > 0) {
+    try {
+      parsed = JSON.parse(rawText) as T & { error?: string };
+    } catch {
+      if (!response.ok) {
+        throw new Error(`${fallbackError} (HTTP ${response.status})`);
+      }
+      throw new Error('Server returned an invalid non-JSON response.');
+    }
+  }
+
+  if (!response.ok) {
+    throw new Error(parsed?.error || `${fallbackError} (HTTP ${response.status})`);
+  }
+
+  if (!parsed) {
+    throw new Error('Server returned an empty response.');
+  }
+
+  return parsed;
+}
+
 export function ResumeAnalysisPage() {
   const {
     authToken,
@@ -52,6 +93,7 @@ export function ResumeAnalysisPage() {
     draftResume,
     setDraftResume,
     addAnalysis,
+    loadDemoSampleAnalysis,
     navigate,
     pushToast,
   } = useWorkspace();
@@ -127,32 +169,39 @@ export function ResumeAnalysisPage() {
         formData.append('file', selectedFile);
       }
 
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token || authToken;
+      if (!token) {
+        throw new Error('Your session has expired. Please sign in again to extract your resume.');
+      }
       setStage('extracting');
       let response: Response;
       if (inputMode === 'file' && selectedFile) {
         response = await fetch('/api/resume/extract', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: {
-            Authorization: `Bearer ${authToken}`,
+            Authorization: `Bearer ${token}`,
           },
           body: formData,
         });
       } else {
         response = await fetch('/api/resume/extract', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
+            Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({ text: pastedResumeText.trim() }),
         });
       }
 
       setStage('identifying');
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || 'Resume extraction failed.');
-      }
+      const data = await parseJsonApiResponse<{ extracted: ExtractedResume }>(
+        response,
+        'Resume extraction failed.'
+      );
 
       setStage('analyzing');
       setStage('preparing');
@@ -245,11 +294,17 @@ export function ResumeAnalysisPage() {
 
     setRunningAnalysis(true);
     try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const token = sessionData.session?.access_token || authToken;
+      if (!token) {
+        throw new Error('Your session has expired. Please sign in again before running analysis.');
+      }
       const res = await fetch('/api/analysis/run', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
           resumeData: draftResume,
@@ -260,13 +315,13 @@ export function ResumeAnalysisPage() {
           },
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Analysis failed.');
-      }
+      const data = await parseJsonApiResponse<{ analysis: SkillAnalysisRecord }>(
+        res,
+        'Analysis failed.'
+      );
 
-      const record = data.analysis as SkillAnalysisRecord;
-      addAnalysis(record);
+      const record = data.analysis;
+      await addAnalysis(record);
       pushToast('success', 'Skill gap analysis and roadmap ready.');
       navigate('skills');
     } catch (err: unknown) {
@@ -277,14 +332,7 @@ export function ResumeAnalysisPage() {
   };
 
   const handleRunDemoFallback = () => {
-    const copy: SkillAnalysisRecord = {
-      ...DEMO_ANALYSIS_RECORD,
-      id: `demo_${Date.now()}`,
-      createdAt: new Date().toISOString(),
-      isDemoSample: true,
-    };
-    addAnalysis(copy);
-    pushToast('info', 'Loaded sample demonstration analysis.');
+    loadDemoSampleAnalysis();
     navigate('skills');
   };
 

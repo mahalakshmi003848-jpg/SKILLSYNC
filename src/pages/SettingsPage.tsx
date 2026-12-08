@@ -291,7 +291,7 @@ export function SettingsPage() {
               Clear saved analysis history
             </p>
             <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              Currently storing {analyses.length} analysis record{analyses.length === 1 ? '' : 's'} on this browser.
+              Currently storing {analyses.length} analysis record{analyses.length === 1 ? '' : 's'} in your account.
             </p>
           </div>
           <button
@@ -326,7 +326,7 @@ export function SettingsPage() {
       <ConfirmDialog
         open={confirmClear}
         title="Clear all saved analyses?"
-        description="This permanently deletes all analysis reports and roadmap progress stored in this browser for your account."
+        description="This permanently deletes all analysis reports and roadmap progress saved to your account."
         confirmLabel="Clear All Data"
         danger
         onCancel={() => setConfirmClear(false)}

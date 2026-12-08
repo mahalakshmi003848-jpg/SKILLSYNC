@@ -137,12 +137,17 @@ export type RoadmapPhaseKey =
 export interface RoadmapItem {
   id: string;
   phase: RoadmapPhaseKey;
+  title?: string;
   skillName: string;
+  description?: string;
+  difficulty?: 'Beginner' | 'Intermediate' | 'Advanced';
+  gapStatus?: SkillMatchStatus;
   priority: 'Critical' | 'High' | 'Medium';
   isMandatory: boolean;
   learningObjective: string;
   estimatedHours: number;
   practicalExercises: string[];
+  projectMilestones?: string[];
   dependencies: string[];
   resourceTitle: string;
   resourcePlatform: string;
@@ -152,6 +157,7 @@ export interface RoadmapItem {
 
 export interface LearningResource {
   id: string;
+  skillId?: string;
   skillName: string;
   title: string;
   platform:
@@ -161,10 +167,20 @@ export interface LearningResource {
     | 'Coursera'
     | 'edX'
     | 'Official Docs'
-    | 'GitHub';
-  resourceType: 'Documentation' | 'Course' | 'Interactive Guide' | 'Reference' | 'Repository';
+    | 'GitHub'
+    | 'GitHub Learning Lab';
+  resourceType:
+    | 'Documentation'
+    | 'Course'
+    | 'Tutorial'
+    | 'Video'
+    | 'Interactive Guide'
+    | 'Reference'
+    | 'Repository';
   difficulty: 'Beginner' | 'Intermediate' | 'Advanced';
   estimatedTime: string;
+  description?: string;
+  reason?: string;
   url: string;
 }
 
@@ -173,10 +189,13 @@ export interface ProjectRecommendation {
   title: string;
   description: string;
   skillsCovered: string[];
+  technologies?: string[];
   difficulty: 'Beginner' | 'Intermediate' | 'Advanced';
   estimatedDuration: string;
+  whyRecommended?: string;
   expectedOutcome: string;
   milestones: string[];
+  resourceUrl?: string;
 }
 
 export interface SkillAnalysisRecord {

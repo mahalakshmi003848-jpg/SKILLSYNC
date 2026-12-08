@@ -268,7 +268,7 @@ export function HistoryPage() {
       <ConfirmDialog
         open={Boolean(pendingDeleteId)}
         title="Delete analysis record?"
-        description="This removes the selected skill comparison and its associated roadmap progress from your local history."
+        description="This removes the selected skill comparison and its associated roadmap progress from your account history."
         confirmLabel="Delete Record"
         danger
         onCancel={() => setPendingDeleteId(null)}

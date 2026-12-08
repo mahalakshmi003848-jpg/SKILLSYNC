@@ -2,8 +2,11 @@ import React, { useState } from 'react';
 import {
   Bell,
   BookOpen,
+  Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
+  Database,
   FilePlus2,
   GitCompare,
   History,
@@ -11,10 +14,12 @@ import {
   LogOut,
   Map,
   Menu,
+  RefreshCw,
   Settings,
   X,
 } from 'lucide-react';
 import { useWorkspace } from '../../context/WorkspaceContext';
+import supabaseSchemaSql from '../../../supabase_schema.sql?raw';
 import { AppRoute } from '../../types/skillsync';
 import { getInitials } from '../../utils/scoring';
 
@@ -37,12 +42,34 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     notifications,
     markNotificationsRead,
     activeAnalysis,
+    needsSchemaSetup,
+    verifySupabaseSchema,
+    pushToast,
   } = useWorkspace();
 
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [copiedSql, setCopiedSql] = useState(false);
+  const [verifyingSchema, setVerifyingSchema] = useState(false);
+
+  const handleCopySql = async () => {
+    try {
+      await navigator.clipboard.writeText(supabaseSchemaSql);
+      setCopiedSql(true);
+      pushToast('success', 'SQL schema copied to clipboard.');
+      setTimeout(() => setCopiedSql(false), 2500);
+    } catch {
+      pushToast('error', 'Unable to copy automatically. Check supabase_schema.sql in project root.');
+    }
+  };
+
+  const handleVerifySchema = async () => {
+    setVerifyingSchema(true);
+    await verifySupabaseSchema();
+    setVerifyingSchema(false);
+  };
 
   const unreadCount = notifications.filter((n) => !n.read).length;
   const currentTitle = NAV_ITEMS.find((n) => n.id === route)?.label || 'Workspace';
@@ -318,7 +345,41 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </header>
 
         {/* Main Content Area */}
-        <main className="flex-1 px-4 sm:px-8 py-8 max-w-[1320px] w-full mx-auto">
+        <main className="flex-1 px-4 sm:px-8 py-8 max-w-[1320px] w-full mx-auto space-y-6">
+          {needsSchemaSetup && (
+            <div className="rounded-xl border border-[#FBBF24]/35 bg-[#FBBF24]/10 p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 text-xs">
+              <div className="flex items-start gap-3">
+                <Database className="w-4 h-4 text-[#FBBF24] shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-semibold text-[var(--text-primary)]">
+                    Complete Supabase table setup to persist analyses
+                  </p>
+                  <p className="mt-1 text-[var(--text-secondary)]">
+                    Your Supabase project is connected, and the <span className="font-mono-metric">profiles</span> &amp; <span className="font-mono-metric">analyses</span> tables need to be created once in your Supabase SQL Editor.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleCopySql}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] font-medium text-[var(--text-primary)] hover:border-[#A78BFA]/60 transition-colors"
+                >
+                  {copiedSql ? <Check className="w-3.5 h-3.5 text-[#34D399]" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedSql ? 'Copied SQL' : 'Copy SQL Schema'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleVerifySchema}
+                  disabled={verifyingSchema}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#A78BFA] text-[#09090D] font-semibold hover:bg-[#818CF8] transition-colors disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${verifyingSchema ? 'animate-spin' : ''}`} />
+                  <span>{verifyingSchema ? 'Checking...' : 'Verify Tables'}</span>
+                </button>
+              </div>
+            </div>
+          )}
           {children}
         </main>
       </div>
