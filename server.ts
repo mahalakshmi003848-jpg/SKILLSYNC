@@ -33,13 +33,27 @@ const upload = multer({
   limits: { fileSize: 5 * 1024 * 1024 },
 });
 
+// Resolve server-side Gemini API key safely (never exposed to browser)
+function resolveGeminiApiKey(): string {
+  const raw =
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    '';
+  const cleaned = raw.trim().replace(/^["']|["']$/g, '').trim();
+  if (!cleaned || cleaned === 'MY_GEMINI_API_KEY') {
+    return '';
+  }
+  return cleaned;
+}
+
 // Initialize Gemini client strictly on server-side with required User-Agent telemetry header
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY' || apiKey.trim() === '') {
+  const apiKey = resolveGeminiApiKey();
+  if (!apiKey) {
     throw Object.assign(
       new Error(
-        'GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets or use Demonstration Mode to explore sample analyses.'
+        'GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in your environment variables and redeploy, or use Demonstration Mode to explore sample analyses.'
       ),
       { statusCode: 503, code: 'MISSING_API_KEY' }
     );
@@ -52,6 +66,64 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+function formatGeminiError(
+  err: unknown,
+  fallbackMessage: string
+): { status: number; message: string; code?: string } {
+  const rawStatus =
+    (err as { statusCode?: number; status?: number })?.statusCode ||
+    (err as { status?: number })?.status ||
+    500;
+  const rawCode = (err as { code?: string })?.code;
+  const rawMessage = err instanceof Error ? err.message : fallbackMessage;
+  const lower = rawMessage.toLowerCase();
+
+  if (rawCode === 'MISSING_API_KEY') {
+    return { status: 503, message: rawMessage, code: 'MISSING_API_KEY' };
+  }
+  if (
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('invalid api key')
+  ) {
+    return {
+      status: 502,
+      message:
+        'Gemini rejected GEMINI_API_KEY (API_KEY_INVALID). Verify that the key in your server environment has no extra quotes/spaces and has no browser HTTP-referrer restriction, then redeploy.',
+      code: 'API_KEY_INVALID',
+    };
+  }
+  if (rawStatus === 403 || lower.includes('permission_denied')) {
+    return {
+      status: 502,
+      message:
+        'Gemini API access was denied for GEMINI_API_KEY. Verify Generative Language API access and key restrictions, then redeploy.',
+      code: 'PERMISSION_DENIED',
+    };
+  }
+  if (rawStatus === 429 || lower.includes('resource_exhausted') || lower.includes('quota')) {
+    return {
+      status: 429,
+      message: 'Gemini API quota or rate limit exceeded. Please wait a moment and try again.',
+      code: 'RESOURCE_EXHAUSTED',
+    };
+  }
+  if (rawStatus === 404 || lower.includes('not_found')) {
+    return {
+      status: 502,
+      message:
+        'The configured Gemini model could not be found for your API key. Verify model availability and try again.',
+      code: 'MODEL_NOT_FOUND',
+    };
+  }
+
+  return {
+    status: rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500,
+    message: rawMessage || fallbackMessage,
+    ...(rawCode ? { code: rawCode } : {}),
+  };
 }
 
 function canonicalUrlForSkill(skillName: string, fallbackPlatform: string): string {
@@ -313,8 +385,7 @@ function parseGeminiJson<T = Record<string, unknown>>(rawText: string | undefine
 // Health / AI Capability Status
 // ============================================================================
 app.get('/api/status', (_req: Request, res: Response) => {
-  const key = process.env.GEMINI_API_KEY;
-  const aiConfigured = Boolean(key && key !== 'MY_GEMINI_API_KEY' && key.trim().length > 10);
+  const aiConfigured = Boolean(resolveGeminiApiKey());
   res.json({ aiConfigured });
 });
 
@@ -459,8 +530,17 @@ app.post(
           };
         } else if (isDocx) {
           fileType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-          const result = await mammoth.extractRawText({ buffer: file.buffer });
-          const docText = result.value?.trim();
+          let docText = '';
+          try {
+            const result = await mammoth.extractRawText({ buffer: file.buffer });
+            docText = result.value?.trim() || '';
+          } catch {
+            res.status(400).json({
+              error:
+                'Could not parse this DOCX file. Please ensure it is a valid, unencrypted Word (.docx) document.',
+            });
+            return;
+          }
           if (!docText || docText.length < 20) {
             res.status(400).json({
               error:
@@ -507,12 +587,11 @@ app.post(
         },
       });
     } catch (err: unknown) {
-      const status =
-        (err as { statusCode?: number; status?: number })?.statusCode ||
-        (err as { status?: number })?.status ||
-        500;
-      const message = err instanceof Error ? err.message : 'Failed to extract resume data.';
-      res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
+      const formatted = formatGeminiError(err, 'Failed to extract resume data.');
+      res.status(formatted.status).json({
+        error: formatted.message,
+        ...(formatted.code ? { code: formatted.code } : {}),
+      });
     }
   }
 );
@@ -1153,12 +1232,11 @@ RULES:
 
     res.json({ analysis: record });
   } catch (err: unknown) {
-    const status =
-      (err as { statusCode?: number; status?: number })?.statusCode ||
-      (err as { status?: number })?.status ||
-      500;
-    const message = err instanceof Error ? err.message : 'Failed to run skill gap analysis.';
-    res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
+    const formatted = formatGeminiError(err, 'Failed to run skill gap analysis.');
+    res.status(formatted.status).json({
+      error: formatted.message,
+      ...(formatted.code ? { code: formatted.code } : {}),
+    });
   }
 });
 
@@ -1339,12 +1417,11 @@ RULES:
 
     res.json({ roadmap });
   } catch (err: unknown) {
-    const status =
-      (err as { statusCode?: number; status?: number })?.statusCode ||
-      (err as { status?: number })?.status ||
-      500;
-    const message = err instanceof Error ? err.message : 'Failed to generate learning roadmap.';
-    res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
+    const formatted = formatGeminiError(err, 'Failed to generate learning roadmap.');
+    res.status(formatted.status).json({
+      error: formatted.message,
+      ...(formatted.code ? { code: formatted.code } : {}),
+    });
   }
 });
 
@@ -1427,13 +1504,11 @@ RULES:
 
     res.json({ resources, projects });
   } catch (err: unknown) {
-    const status =
-      (err as { statusCode?: number; status?: number })?.statusCode ||
-      (err as { status?: number })?.status ||
-      500;
-    const message =
-      err instanceof Error ? err.message : 'Failed to generate recommendations.';
-    res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
+    const formatted = formatGeminiError(err, 'Failed to generate recommendations.');
+    res.status(formatted.status).json({
+      error: formatted.message,
+      ...(formatted.code ? { code: formatted.code } : {}),
+    });
   }
 });
 

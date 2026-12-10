@@ -17,7 +17,10 @@ function readFallbackSupabaseConfig(): SupabasePublicConfig {
   try {
     if (typeof import.meta?.url === 'string') {
       const currentDir = path.dirname(fileURLToPath(import.meta.url));
-      candidates.push(path.resolve(currentDir, '../../supabase-config.json'));
+      candidates.push(
+        path.resolve(currentDir, '../supabase-config.json'),
+        path.resolve(currentDir, '../../supabase-config.json')
+      );
     }
   } catch {
     // Ignore import.meta resolution failures in bundled runtimes
