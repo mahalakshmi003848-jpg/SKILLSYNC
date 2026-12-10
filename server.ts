@@ -7,7 +7,7 @@ import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
-import { AuthRequest, requireAuth } from './src/middleware/auth.ts';
+import { AuthRequest, requireAuth } from './src/middleware/auth';
 import type {
   AnalyzedSkill,
   LearningResource,
@@ -15,10 +15,11 @@ import type {
   RoadmapItem,
   RoadmapPhaseKey,
   SkillAnalysisRecord,
-} from './src/types/skillsync.ts';
+} from './src/types/skillsync';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __filename =
+  typeof import.meta?.url === 'string' ? fileURLToPath(import.meta.url) : '';
+const __dirname = __filename ? path.dirname(__filename) : process.cwd();
 
 const PORT = 3000;
 
@@ -1485,4 +1486,9 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+export { app };
+export default app;

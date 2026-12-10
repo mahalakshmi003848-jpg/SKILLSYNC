@@ -1,18 +1,71 @@
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient, type User as SupabaseUser } from '@supabase/supabase-js';
 import { Request, Response, NextFunction } from 'express';
-import type { User as SupabaseUser } from '@supabase/supabase-js';
-import supabaseConfig from '../../supabase-config.json';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
-const supabaseUrl = process.env.VITE_SUPABASE_URL?.trim() || supabaseConfig.url;
-const supabaseKey =
-  process.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() || supabaseConfig.publishableKey;
+interface SupabasePublicConfig {
+  url?: string;
+  publishableKey?: string;
+}
 
-const supabaseAuthVerifier = createClient(supabaseUrl, supabaseKey, {
-  auth: {
-    persistSession: false,
-    autoRefreshToken: false,
-  },
-});
+let cachedConfig: { url: string; key: string } | null = null;
+let cachedClient: SupabaseClient | null = null;
+
+function readFallbackSupabaseConfig(): SupabasePublicConfig {
+  const candidates = [path.resolve(process.cwd(), 'supabase-config.json')];
+  try {
+    if (typeof import.meta?.url === 'string') {
+      const currentDir = path.dirname(fileURLToPath(import.meta.url));
+      candidates.push(path.resolve(currentDir, '../../supabase-config.json'));
+    }
+  } catch {
+    // Ignore import.meta resolution failures in bundled runtimes
+  }
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const raw = fs.readFileSync(candidate, 'utf8');
+        return JSON.parse(raw) as SupabasePublicConfig;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return {};
+}
+
+function getSupabaseAuthVerifier(): SupabaseClient | null {
+  const envUrl =
+    process.env.SUPABASE_URL?.trim() || process.env.VITE_SUPABASE_URL?.trim() || '';
+  const envKey =
+    process.env.SUPABASE_PUBLISHABLE_KEY?.trim() ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ||
+    process.env.SUPABASE_ANON_KEY?.trim() ||
+    process.env.VITE_SUPABASE_ANON_KEY?.trim() ||
+    '';
+
+  const fileConfig = !envUrl || !envKey ? readFallbackSupabaseConfig() : {};
+  const supabaseUrl = envUrl || fileConfig.url?.trim() || '';
+  const supabaseKey = envKey || fileConfig.publishableKey?.trim() || '';
+
+  if (!supabaseUrl || !supabaseKey) {
+    return null;
+  }
+
+  if (!cachedClient || cachedConfig?.url !== supabaseUrl || cachedConfig?.key !== supabaseKey) {
+    cachedConfig = { url: supabaseUrl, key: supabaseKey };
+    cachedClient = createClient(supabaseUrl, supabaseKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    });
+  }
+
+  return cachedClient;
+}
 
 export interface AuthRequest extends Request {
   user?: SupabaseUser;
@@ -32,6 +85,14 @@ export const requireAuth = async (
   const token = authHeader.split('Bearer ')[1]?.trim();
   if (!token) {
     res.status(401).json({ error: 'Unauthorized: Empty authentication token.' });
+    return;
+  }
+
+  const supabaseAuthVerifier = getSupabaseAuthVerifier();
+  if (!supabaseAuthVerifier) {
+    res.status(500).json({
+      error: 'Server configuration error: Supabase URL or publishable key is not configured.',
+    });
     return;
   }
 
