@@ -13,12 +13,17 @@ import {
   X,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import { supabase } from '../lib/supabase';
 import {
   SAMPLE_JOB_DESCRIPTIONS,
   SAMPLE_RESUME,
 } from '../data/samples';
-import { ExtractedResume, JobInput, SkillAnalysisRecord } from '../types/skillsync';
+import { JobInput } from '../types/skillsync';
+import {
+  extractTextFromResumeFile,
+  validateResumeFile,
+} from '../utils/fileExtractor';
+import { parseResumeTextToStructured } from '../utils/resumeParser';
+import { runRuleBasedAnalysis } from '../utils/skillMatcher';
 
 type ProcessingStage =
   | 'idle'
@@ -30,7 +35,7 @@ type ProcessingStage =
   | 'done';
 
 const EXTRACTION_STAGES: Array<{ key: ProcessingStage; label: string }> = [
-  { key: 'uploading', label: '1. Uploading resume' },
+  { key: 'uploading', label: '1. Reading file' },
   { key: 'extracting', label: '2. Extracting text' },
   { key: 'identifying', label: '3. Identifying skills' },
   { key: 'analyzing', label: '4. Analyzing experience' },
@@ -44,52 +49,9 @@ type SkillArrayField =
   | 'toolsAndTechnologies'
   | 'softSkills';
 
-async function parseJsonApiResponse<T>(
-  response: Response,
-  fallbackError: string
-): Promise<T> {
-  const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  const rawText = await response.text();
-  const trimmed = rawText.trimStart();
-  const looksLikeHtml =
-    contentType.includes('text/html') ||
-    trimmed.toLowerCase().startsWith('<!doctype') ||
-    trimmed.toLowerCase().startsWith('<html');
-
-  if (looksLikeHtml) {
-    throw new Error(
-      `API endpoint returned HTML instead of JSON (HTTP ${response.status}). Check that the backend API server is active or refresh your session and try again.`
-    );
-  }
-
-  let parsed: (T & { error?: string }) | null = null;
-  if (trimmed.length > 0) {
-    try {
-      parsed = JSON.parse(rawText) as T & { error?: string };
-    } catch {
-      if (!response.ok) {
-        throw new Error(`${fallbackError} (HTTP ${response.status})`);
-      }
-      throw new Error('Server returned an invalid non-JSON response.');
-    }
-  }
-
-  if (!response.ok) {
-    throw new Error(parsed?.error || `${fallbackError} (HTTP ${response.status})`);
-  }
-
-  if (!parsed) {
-    throw new Error('Server returned an empty response.');
-  }
-
-  return parsed;
-}
-
 export function ResumeAnalysisPage() {
   const {
-    authToken,
     user,
-    aiConfigured,
     draftResume,
     setDraftResume,
     addAnalysis,
@@ -129,19 +91,12 @@ export function ResumeAnalysisPage() {
 
   const validateAndAcceptFile = (file: File) => {
     setExtractError(null);
-    const ext = file.name.split('.').pop()?.toLowerCase() || '';
-    const allowedExt = ['pdf', 'docx', 'txt'];
-    if (!allowedExt.includes(ext)) {
-      setExtractError(
-        `Unsupported file type (.${ext || 'unknown'}). Please upload a PDF, DOCX, or TXT file.`
-      );
-      return;
+    try {
+      validateResumeFile(file);
+      setSelectedFile(file);
+    } catch (err: unknown) {
+      setExtractError(err instanceof Error ? err.message : 'Unsupported file.');
     }
-    if (file.size > 5 * 1024 * 1024) {
-      setExtractError('File exceeds the 5 MB size limit. Please upload a smaller file.');
-      return;
-    }
-    setSelectedFile(file);
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -154,7 +109,7 @@ export function ResumeAnalysisPage() {
   const handleExtractResume = async () => {
     setExtractError(null);
     if (inputMode === 'file' && !selectedFile) {
-      setExtractError('Please choose a PDF or DOCX file first.');
+      setExtractError('Please choose a PDF, DOCX, or TXT file first.');
       return;
     }
     if (inputMode === 'paste' && pastedResumeText.trim().length < 30) {
@@ -164,50 +119,35 @@ export function ResumeAnalysisPage() {
 
     try {
       setStage('uploading');
-      const formData = new FormData();
-      if (inputMode === 'file' && selectedFile) {
-        formData.append('file', selectedFile);
-      }
+      let rawText = '';
+      let fileName = 'Pasted_Resume.txt';
+      let fileType = 'text/plain';
 
-      const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData.session?.access_token || authToken;
-      if (!token) {
-        throw new Error('Your session has expired. Please sign in again to extract your resume.');
-      }
-      setStage('extracting');
-      let response: Response;
       if (inputMode === 'file' && selectedFile) {
-        response = await fetch('/api/resume/extract', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-          body: formData,
-        });
+        const doc = await extractTextFromResumeFile(selectedFile, (nextStage) =>
+          setStage(nextStage)
+        );
+        rawText = doc.text;
+        fileName = doc.fileName;
+        fileType = doc.fileType;
       } else {
-        response = await fetch('/api/resume/extract', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ text: pastedResumeText.trim() }),
-        });
+        setStage('extracting');
+        rawText = pastedResumeText.trim();
       }
 
       setStage('identifying');
-      const data = await parseJsonApiResponse<{ extracted: ExtractedResume }>(
-        response,
-        'Resume extraction failed.'
-      );
+      const extracted = parseResumeTextToStructured({
+        text: rawText,
+        fileName,
+        fileType,
+      });
 
       setStage('analyzing');
+      await new Promise((resolve) => setTimeout(resolve, 120));
       setStage('preparing');
-      setDraftResume(data.extracted as ExtractedResume);
+      setDraftResume(extracted);
       setStage('done');
-      pushToast('success', 'Resume parsed. Review and adjust extracted skills below.');
+      pushToast('success', 'Resume parsed cleanly. Review and adjust extracted skills below.');
     } catch (err: unknown) {
       setStage('idle');
       setExtractError(err instanceof Error ? err.message : 'Unable to parse resume.');
@@ -294,35 +234,16 @@ export function ResumeAnalysisPage() {
 
     setRunningAnalysis(true);
     try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData.session?.access_token || authToken;
-      if (!token) {
-        throw new Error('Your session has expired. Please sign in again before running analysis.');
-      }
-      const res = await fetch('/api/analysis/run', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+      const record = runRuleBasedAnalysis({
+        resumeData: draftResume,
+        jobInput,
+        weights: {
+          mandatoryWeight: user?.preferences?.mandatoryWeight ?? 2,
+          preferredWeight: user?.preferences?.preferredWeight ?? 1,
         },
-        body: JSON.stringify({
-          resumeData: draftResume,
-          jobInput,
-          weights: {
-            mandatoryWeight: user?.preferences?.mandatoryWeight ?? 2,
-            preferredWeight: user?.preferences?.preferredWeight ?? 1,
-          },
-        }),
       });
-      const data = await parseJsonApiResponse<{ analysis: SkillAnalysisRecord }>(
-        res,
-        'Analysis failed.'
-      );
-
-      const record = data.analysis;
       await addAnalysis(record);
-      pushToast('success', 'Skill gap analysis and roadmap ready.');
+      pushToast('success', 'Skill gap analysis and learning roadmap ready.');
       navigate('skills');
     } catch (err: unknown) {
       setAnalysisError(err instanceof Error ? err.message : 'Unable to complete analysis.');
@@ -357,12 +278,6 @@ export function ResumeAnalysisPage() {
             Extract structured evidence from your resume, refine detected skills, and evaluate against a target job.
           </p>
         </div>
-
-        {aiConfigured === false && (
-          <div className="text-xs text-[#FBBF24] border border-[#FBBF24]/30 bg-[#FBBF24]/10 rounded-lg px-3.5 py-2">
-            AI key not detected on server — sample demonstration mode available below.
-          </div>
-        )}
       </div>
 
       {/* STEP 1: RESUME UPLOAD & EXTRACTION */}
@@ -522,7 +437,7 @@ export function ResumeAnalysisPage() {
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-main)] p-5 space-y-3">
             <div className="flex items-center gap-2 text-xs font-medium text-[#A78BFA]">
               <Loader2 className="w-4 h-4 animate-spin" />
-              <span>Processing resume on server...</span>
+              <span>Extracting resume text and matching skills...</span>
             </div>
             <div className="grid sm:grid-cols-5 gap-2">
               {EXTRACTION_STAGES.map((st, idx) => {

@@ -3,6 +3,10 @@ import type { Session } from '@supabase/supabase-js';
 import { DEMO_ANALYSIS_RECORD } from '../data/samples';
 import { supabase } from '../lib/supabase';
 import {
+  generateRuleBasedRecommendations,
+  generateRuleBasedRoadmap,
+} from '../utils/skillMatcher';
+import {
   AppRoute,
   ExtractedResume,
   LearningResource,
@@ -32,7 +36,6 @@ interface WorkspaceContextValue {
   authReady: boolean;
   authToken: string | null;
   user: UserProfile | null;
-  aiConfigured: boolean | null;
   loadingWorkspace: boolean;
   needsSchemaSetup: boolean;
   verifySupabaseSchema: () => Promise<void>;
@@ -161,7 +164,6 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
-  const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [needsSchemaSetup, setNeedsSchemaSetup] = useState(false);
   const [analyses, setAnalyses] = useState<SkillAnalysisRecord[]>([]);
@@ -192,20 +194,6 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       // ignore storage errors
     }
   }, [theme]);
-
-  useEffect(() => {
-    fetch('/api/status', { credentials: 'same-origin' })
-      .then(async (res) => {
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (!res.ok || !ct.includes('application/json')) {
-          setAiConfigured(false);
-          return;
-        }
-        const data = (await res.json()) as { aiConfigured?: boolean };
-        setAiConfigured(Boolean(data?.aiConfigured));
-      })
-      .catch(() => setAiConfigured(false));
-  }, []);
 
   const pushToast = useCallback((type: ToastMessage['type'], text: string) => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -576,54 +564,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         throw new Error('Selected analysis could not be found.');
       }
 
-      const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData.session?.access_token || authToken;
-      if (!token) {
-        throw new Error('Your session has expired. Please sign in again to generate the roadmap.');
-      }
-
-      const res = await fetch('/api/analysis/roadmap', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          jobTitle: target.jobTitle,
-          resumeSnapshot: target.resumeSnapshot,
-          skills: target.skills,
-          projects: target.projects,
-        }),
+      const nextRoadmap = generateRuleBasedRoadmap({
+        jobTitle: target.jobTitle,
+        resumeSnapshot: target.resumeSnapshot,
+        skills: target.skills,
+        projects: target.projects,
       });
 
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      const rawText = await res.text();
-      const trimmed = rawText.trimStart().toLowerCase();
-      if (
-        contentType.includes('text/html') ||
-        trimmed.startsWith('<!doctype') ||
-        trimmed.startsWith('<html')
-      ) {
-        throw new Error(
-          `Roadmap endpoint returned HTML instead of JSON (HTTP ${res.status}). Refresh your session and retry.`
-        );
-      }
-
-      let parsed: { roadmap?: RoadmapItem[]; error?: string } = {};
-      if (trimmed.length > 0) {
-        try {
-          parsed = JSON.parse(rawText) as { roadmap?: RoadmapItem[]; error?: string };
-        } catch {
-          throw new Error(`Invalid response while generating roadmap (HTTP ${res.status}).`);
-        }
-      }
-
-      if (!res.ok) {
-        throw new Error(parsed.error || `Failed to generate roadmap (HTTP ${res.status}).`);
-      }
-
-      const nextRoadmap = Array.isArray(parsed.roadmap) ? parsed.roadmap : [];
       setAnalyses((prev) =>
         prev.map((a) => (a.id === analysisId ? { ...a, roadmap: nextRoadmap } : a))
       );
@@ -642,7 +589,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
       return nextRoadmap;
     },
-    [analyses, authToken, user, needsSchemaSetup, pushToast]
+    [analyses, user, needsSchemaSetup, pushToast]
   );
 
   const regenerateRecommendations = useCallback(
@@ -654,68 +601,12 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         throw new Error('Selected analysis could not be found.');
       }
 
-      const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData.session?.access_token || authToken;
-      if (!token) {
-        throw new Error(
-          'Your session has expired. Please sign in again to generate recommendations.'
-        );
-      }
-
-      const res = await fetch('/api/analysis/recommendations', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
+      const { resources: nextResources, projects: nextProjects } =
+        generateRuleBasedRecommendations({
           jobTitle: target.jobTitle,
           resumeSnapshot: target.resumeSnapshot,
           skills: target.skills,
-        }),
-      });
-
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      const rawText = await res.text();
-      const trimmed = rawText.trimStart().toLowerCase();
-      if (
-        contentType.includes('text/html') ||
-        trimmed.startsWith('<!doctype') ||
-        trimmed.startsWith('<html')
-      ) {
-        throw new Error(
-          `Recommendations endpoint returned HTML instead of JSON (HTTP ${res.status}). Refresh your session and retry.`
-        );
-      }
-
-      let parsed: {
-        resources?: LearningResource[];
-        projects?: ProjectRecommendation[];
-        error?: string;
-      } = {};
-      if (trimmed.length > 0) {
-        try {
-          parsed = JSON.parse(rawText) as {
-            resources?: LearningResource[];
-            projects?: ProjectRecommendation[];
-            error?: string;
-          };
-        } catch {
-          throw new Error(
-            `Invalid response while generating recommendations (HTTP ${res.status}).`
-          );
-        }
-      }
-
-      if (!res.ok) {
-        throw new Error(
-          parsed.error || `Failed to generate recommendations (HTTP ${res.status}).`
-        );
-      }
-
-      const nextResources = Array.isArray(parsed.resources) ? parsed.resources : [];
-      const nextProjects = Array.isArray(parsed.projects) ? parsed.projects : [];
+        });
 
       // Keep roadmap resource links synced with matching generated resources
       const resBySkill = new Map<string, LearningResource>();
@@ -768,7 +659,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
       return { resources: nextResources, projects: nextProjects };
     },
-    [analyses, authToken, user, needsSchemaSetup, pushToast]
+    [analyses, user, needsSchemaSetup, pushToast]
   );
 
   const linkProjectToRoadmap = useCallback(
@@ -897,7 +788,6 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     authReady,
     authToken,
     user,
-    aiConfigured,
     loadingWorkspace,
     needsSchemaSetup,
     verifySupabaseSchema,

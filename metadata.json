@@ -2,5 +2,5 @@
   "name": "SkillSync AI",
   "description": "Your Skills. Your Future. One Smart Analysis. Intelligent career-readiness and skill gap analysis platform.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }

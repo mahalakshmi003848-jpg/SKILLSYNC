@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { AnalyzedSkill, SkillMatchStatus } from '../types/skillsync';
+import { getAdditionalResumeSkills } from '../utils/skillMatcher';
 
 const CATEGORIES = ['All', 'Language', 'Framework', 'Tool & Cloud', 'Core Concept', 'Soft Skill'] as const;
 
@@ -77,6 +78,10 @@ export function SkillComparisonPage() {
   const matched = filteredSkills.filter((s) => s.status === 'matched');
   const partial = filteredSkills.filter((s) => s.status === 'partial');
   const missing = filteredSkills.filter((s) => s.status === 'missing');
+  const additionalResumeSkills = getAdditionalResumeSkills(
+    activeAnalysis.resumeSnapshot,
+    activeAnalysis.skills
+  );
 
   const renderSkillGroup = (
     title: string,
@@ -439,6 +444,34 @@ export function SkillComparisonPage() {
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-8 text-center text-sm text-[var(--text-secondary)]">
             No skills match your current search or filter selection.
           </div>
+        )}
+
+        {additionalResumeSkills.length > 0 && (
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-6 space-y-3">
+            <div className="flex items-baseline justify-between gap-4 border-b border-[var(--border-subtle)] pb-2.5">
+              <div>
+                <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                  Additional Resume Skills
+                </h2>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Skills identified in your resume outside the explicit requirements of {activeAnalysis.jobTitle}
+                </p>
+              </div>
+              <span className="font-mono-metric text-xs text-[var(--text-secondary)]">
+                {additionalResumeSkills.length} extra skills
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2 pt-1">
+              {additionalResumeSkills.map((skill) => (
+                <span
+                  key={skill}
+                  className="px-2.5 py-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-main)] text-xs text-[var(--text-primary)]"
+                >
+                  {skill}
+                </span>
+              ))}
+            </div>
+          </section>
         )}
       </div>
     </div>
