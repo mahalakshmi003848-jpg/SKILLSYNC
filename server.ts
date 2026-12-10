@@ -7,7 +7,7 @@ import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
-import { AuthRequest, requireAuth } from './src/middleware/auth';
+import { AuthRequest, requireAuth } from './src/middleware/auth.js';
 import type {
   AnalyzedSkill,
   LearningResource,
@@ -15,7 +15,7 @@ import type {
   RoadmapItem,
   RoadmapPhaseKey,
   SkillAnalysisRecord,
-} from './src/types/skillsync';
+} from './src/types/skillsync.js';
 
 const __filename =
   typeof import.meta?.url === 'string' ? fileURLToPath(import.meta.url) : '';
@@ -1486,7 +1486,13 @@ async function startServer() {
   });
 }
 
-if (!process.env.VERCEL) {
+const isServerlessRuntime = Boolean(
+  process.env.VERCEL ||
+    process.env.VERCEL_ENV ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME
+);
+
+if (!isServerlessRuntime) {
   startServer();
 }
 

@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import app from '../server';
+import app from '../server.js';
 
 export default function handler(req: IncomingMessage, res: ServerResponse) {
   if (req.url) {
@@ -20,8 +20,20 @@ export default function handler(req: IncomingMessage, res: ServerResponse) {
           req.url = `${parsed.pathname}${remainingQuery ? `?${remainingQuery}` : ''}`;
         }
       } else if (parsed.pathname === '/api/index') {
-        const remainingQuery = parsed.searchParams.toString();
-        req.url = `/api${remainingQuery ? `?${remainingQuery}` : ''}`;
+        const forwardedRaw =
+          req.headers['x-vercel-forwarded-url'] ||
+          req.headers['x-forwarded-uri'] ||
+          req.headers['x-original-url'];
+        const forwardedPath = Array.isArray(forwardedRaw)
+          ? forwardedRaw[0]
+          : forwardedRaw;
+
+        if (typeof forwardedPath === 'string' && forwardedPath.startsWith('/api')) {
+          req.url = forwardedPath;
+        } else {
+          const remainingQuery = parsed.searchParams.toString();
+          req.url = `/api${remainingQuery ? `?${remainingQuery}` : ''}`;
+        }
       }
     } catch {
       // Preserve incoming req.url if URL parsing fails
